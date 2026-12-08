@@ -1,0 +1,1441 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 18d3805..cbf269b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -12,6 +12,8 @@ set(CMAKE_BUILD_TYPE RELEASE)
+ 
+ set(POWER_RELEASE orion_power_beta_mar2003)
+ set(GRAPH_LIB graph_lib)
++# changed by loong at 2026-2-27
++set(INTERCHIPLET ../interchiplet/includes)
+ 
+ add_subdirectory(${POWER_RELEASE}/power)
+ add_subdirectory(${GRAPH_LIB})
+@@ -19,8 +21,10 @@ add_subdirectory(${GRAPH_LIB})
+ set(CMAKE_CXX_FLAGS "-DS_OUT_DEBUG -Wno-deprecated -g -DPOWER_TEST")
+ include_directories(${POWER_RELEASE}/power ${POWER_RELEASE}/library)
+ include_directories(${GRAPH_LIB})
++# changed by loong at 2026-2-27
++include_directories(${INTERCHIPLET})
+ 
+-set(SIM_SRCS SString.cc SStd.cc SRGen.cc configuration.cc flit.cc sim_router.cc sim_routing.cc sim_vcarb.cc  mess_event.cc sim_foundation.cc sim_protoengine.cc mess_queue.cc main.cc)
++set(SIM_SRCS SString.cc SStd.cc SRGen.cc configuration.cc flit.cc sim_router.cc sim_routing.cc sim_vcarb.cc  mess_event.cc sim_foundation.cc sim_protoengine.cc mess_queue.cc net_parallel.cc domain_execution.cc main.cc)
+ aux_source_directory(changes NEW_SRCS)
+ 
+ link_directories(${POWER_RELEASE}/power)
+@@ -32,6 +36,7 @@ include_directories(${Boost_INCLUDE_DIRS})
+ 
+ add_executable(popnet ${SIM_SRCS} ${NEW_SRCS})
+ 
+-target_link_libraries(popnet orion_power mygraph)
++find_package(Threads REQUIRED)
++target_link_libraries(popnet orion_power mygraph Threads::Threads)
+ 
+ target_link_libraries(popnet ${Boost_LIBRARIES})
+diff --git a/SRGen.cc b/SRGen.cc
+index 15b5731..9e987c0 100644
+--- a/SRGen.cc
++++ b/SRGen.cc
+@@ -4,6 +4,16 @@
+ 
+ /*##########################################################################*/
+ SRGen * SRGen::rg_ = 0;
++thread_local std::mt19937_64 *SRGen::local_stream_ = nullptr;
++bool SRGen::routerStreamsEnabled() {
++    static const bool enabled = [] { const char *v = std::getenv("LEGOSIM_V2_NOI_WORKERS");
++        return v && std::atoi(v) > 0; }();
++    return enabled;
++}
++SRGen::ScopedStream::ScopedStream(std::mt19937_64 &stream)
++    : previous_(local_stream_) {
++    if (routerStreamsEnabled()) local_stream_ = &stream;
++}
+ /*===========================================================================*/
+ SRGen::SRGen(long a) :
+ 	seed_(a)
+@@ -21,12 +31,14 @@ SRGen::SRGen() :
+ }
+ /*===========================================================================*/
+ double SRGen::sflat01() {
++    if (local_stream_) return std::generate_canonical<double, 53>(*local_stream_);
+ 	double a = random() * 1.0 / RAND_MAX;
+ 	return a;
+ }
+ 
+ /*===========================================================================*/
+ void SRGen::set_seed(long a) {
++    seed_ = a;
+ 	srandom(a);
+ }
+ /*===========================================================================*/
+diff --git a/SRGen.h b/SRGen.h
+index b3d0de9..1291e74 100644
+--- a/SRGen.h
++++ b/SRGen.h
+@@ -6,6 +6,7 @@
+ #include <iosfwd>
+ #include <stdlib.h>
+ #include <cassert>
++#include <random>
+ 
+ /*===========================================================================*/
+ // Random number generator.  True Gaussian pseudo-random variables.
+@@ -15,9 +16,18 @@ class SRGen
+ 	private:
+ 		long seed_;
+ 		static SRGen * rg_;
++		static thread_local std::mt19937_64 *local_stream_;
+ 		double sflat01();
+ 		double gauss01();
+ 	public:
++        class ScopedStream {
++            std::mt19937_64 *previous_;
++          public:
++            explicit ScopedStream(std::mt19937_64 &stream);
++            ~ScopedStream() { local_stream_ = previous_; }
++        };
++        static bool routerStreamsEnabled();
++        long seed() const { return seed_; }
+ 		static const SRGen & rg() {return *rg_;}
+ 		static SRGen & wrg() {return *rg_;}
+ 		double flat_d(double low, double high);
+diff --git a/configuration.cc b/configuration.cc
+index 4965add..682ce00 100644
+--- a/configuration.cc
++++ b/configuration.cc
+@@ -112,6 +112,7 @@ configuration::configuration(int argc, char * const argv []):
+ 			case 'm':
+ 				report_period=Conv(optarg);
+ 				break;
++
+ 			
+ 			case 'C':
+ 				reconfigurationFilePath=optarg;
+diff --git a/domain_execution.cc b/domain_execution.cc
+new file mode 100644
+index 0000000..5d6e3a1
+--- /dev/null
++++ b/domain_execution.cc
+@@ -0,0 +1,130 @@
++#include "sim_foundation.h"
++#include "mess_queue.h"
++#include <cstdlib>
++#include <algorithm>
++#include <limits>
++#include <map>
++#include <stdexcept>
++
++void sim_foundation::reload_domains() {
++    if (requested_workers_ == 0 || partition_path_.empty() || cube_size_ != 2 ||
++        configuration::ap().routing_alg() != XY_) return;
++    std::ifstream input(partition_path_);
++    if (!input) return; // No tree yet: one conservative execution group.
++    std::string tag;
++    long version;
++    if (!(input >> tag >> version) || tag != "version")
++        throw std::runtime_error("Invalid NoI domain-map header");
++    if (version == partition_version_) return;
++    struct Seed { long x, y, domain; };
++    std::vector<Seed> seeds;
++    Seed seed;
++    std::map<long, long> assigned;
++    while (input >> seed.x) {
++        if (!(input >> seed.y >> seed.domain))
++            throw std::runtime_error("Truncated NoI domain map");
++        if (seed.x < 0 || seed.y < 0 || seed.x >= ary_size_ || seed.y >= ary_size_ || seed.domain < 0)
++            throw std::runtime_error("Invalid NoI domain-map coordinate");
++        long id = seed.x * ary_size_ + seed.y;
++        if (!assigned.emplace(id, seed.domain).second)
++            throw std::runtime_error("Duplicate router in NoI domain map");
++        seeds.push_back(seed);
++    }
++    if (!input.eof()) throw std::runtime_error("Truncated NoI domain map");
++    std::map<long, std::vector<long> > groups;
++    for (long id : active_router_ids_) {
++        long domain = 0, distance = std::numeric_limits<long>::max();
++        for (const auto &s : seeds) {
++            long d = std::labs(id / ary_size_ - s.x) + std::labs(id % ary_size_ - s.y);
++            if (d < distance || (d == distance && s.domain < domain)) {
++                domain = s.domain; distance = d;
++            }
++        }
++        groups[domain].push_back(id);
++    }
++    logical_domain_count_=groups.size();
++    router_groups_.clear();
++    // Execution tiles do not create GM domains or duplicate physical state.
++    // Even one weak-locality GM can use router workers; effects retain the
++    // original deterministic router order and a single global clock.
++    const size_t grain=std::max<size_t>(1,(active_router_ids_.size()+std::max(1,requested_workers_)-1)/std::max(1,requested_workers_));
++    for(auto &group:groups) for(size_t begin=0;begin<group.second.size();begin+=grain)
++        router_groups_.emplace_back(group.second.begin()+begin,group.second.begin()+std::min(begin+grain,group.second.size()));
++    partition_version_ = version;
++    ++partition_loads_;
++}
++
++void sim_foundation::advance_router_groups(time_type period) {
++    bool safe = requested_workers_ > 0 && cube_size_ == 2 &&
++                configuration::ap().routing_alg() == XY_ &&
++                configuration::ap().sync_protocol_enable() && proto_engine_.parallelSafe();
++    if (restricted_routers_ && !safe) throw std::runtime_error("unsafe protocol in restricted router domain");
++    if (!safe) {
++        ++serial_rounds_;
++        for (long id : active_router_ids_) inter_network_[id].router_sim_pwr(period);
++        return;
++    }
++    // One scheduler thread can apply effects directly in router-id order.
++    // Parallel-safe protocols have no same-round cross-router mutations; the
++    // buffering/replay cost is useful only when workers actually run together.
++    if (!router_pool_ || router_groups_.size() == 1) {
++        ++serial_rounds_;
++        router_tasks_ += active_router_ids_.size();
++        for (long id : active_router_ids_) inter_network_[id].router_sim_pwr(period);
++        return;
++    }
++    auto group_job = [this, period](unsigned group) {
++        for (long id : router_groups_[group]) {
++            auto &out = router_outputs_[id];
++            out.clear();
++            router_effects = &out;
++            inter_network_[id].router_sim_pwr(period);
++            router_effects = nullptr;
++        }
++    };
++    if (router_pool_ && router_groups_.size() > 1) {
++        ++parallel_rounds_;
++        router_pool_->run(router_groups_.size(), group_job);
++    } else {
++        ++serial_rounds_;
++        for (unsigned i = 0; i < router_groups_.size(); ++i) group_job(i);
++    }
++    router_tasks_ += active_router_ids_.size();
++    // Preserve original router order, including relative order of protocol
++    // notifications, credits and wires produced inside each router.
++    for (auto &out : router_outputs_) {
++        for (auto &effect : out) {
++            switch (effect.kind) {
++                case RouterEffect::EVENT:
++                    mess_queue::wm_pointer().add_message(effect.event); break;
++                case RouterEffect::PROTOCOL:
++                    proto_engine_.update_trans(effect.time, effect.flit); break;
++                case RouterEffect::FINISHED:
++                    mess_queue::wm_pointer().TotFin_inc(); break;
++            }
++        }
++        out.clear();
++    }
++}
++
++void sim_foundation::dump_parallel_stats() const {
++    const char *path = std::getenv("LEGOSIM_V2_NOI_STATS");
++    if (!path) return;
++    std::ofstream out(path);
++    out << "physical_router_count " << router_counter_ << "\n"
++        << "active_router_count " << active_router_ids_.size() << "\n"
++        << "requested_workers " << requested_workers_ << "\n"
++        << "pool_workers " << (router_pool_ ? router_pool_->size() : 0) << "\n"
++        << "domains " << logical_domain_count_ << "\n"
++        << "router_execution_groups " << router_groups_.size() << "\n"
++        << "partition_version " << partition_version_ << "\n"
++        << "partition_loads " << partition_loads_ << "\n"
++        << "parallel_rounds " << parallel_rounds_ << "\n"
++        << "serial_rounds " << serial_rounds_ << "\n"
++        << "router_tasks " << router_tasks_ << "\n"
++        << "network_elapsed_ns " << network_elapsed_ns_ << "\n"
++        << "sync_wait_ns " << sync_wait_ns_ << "\n"
++        << "network_active_ns " << (network_elapsed_ns_ - sync_wait_ns_) << "\n"
++        << "sync_calls " << sync_calls_ << "\n"
++        << "peak_active_workers " << (router_pool_ ? router_pool_->peakActive() : 0) << "\n";
++}
+diff --git a/mess_event.cc b/mess_event.cc
+index d8eb0d1..70fdfcc 100644
+--- a/mess_event.cc
++++ b/mess_event.cc
+@@ -79,6 +79,17 @@ mess_event::mess_event(const mess_event& me):
+ 	eventInfo.flitInfo={me.pc(),me.vc()};
+ }
+ 
++mess_event::mess_event(time_type t, mess_type mt,
++					   const add_type &a, const add_type &b) : time_(t),
++															   mess_(mt),
++															   src_(a),
++															   des_(b),
++															   /* pc_(),
++															   vc_(), */
++															   flit_()
++{
++}
++
+ ostream& operator<<(ostream & os, const mess_event & sg) 
+ {
+ 	os <<"time: "<<sg.time_<<"\tmess type: "<<sg.mess_<<endl;
+diff --git a/mess_event.h b/mess_event.h
+index 8680963..554fc5b 100644
+--- a/mess_event.h
++++ b/mess_event.h
+@@ -83,6 +83,9 @@ class mess_event {
+ 		mess_event(mess_event& me);
+ 		mess_event(const mess_event& me);
+ 
++		mess_event(time_type t, mess_type mt,
++				   const add_type &a, const add_type &b);
++
+ 		time_type getRoutingPeriod()const;
+ };
+ #endif
+diff --git a/mess_queue.cc b/mess_queue.cc
+index 947e7c3..151ac4c 100644
+--- a/mess_queue.cc
++++ b/mess_queue.cc
+@@ -4,6 +4,11 @@
+ #include <iostream>
+ #include <strstream>
+ #include <unistd.h>
++#include <time.h>
++#include <chrono>
++#include <cstdlib>
++
++#include "sync_protocol.h"
+ 
+ //#include"global.h"
+ 
+@@ -11,12 +16,22 @@
+ ofstream logfile("popnet.log");
+ 
+ bool operator<(const mess_event & a, const mess_event & b) {
+-	return a.event_start() < b.event_start();
++	return b > a;
+ }
+ 
+ bool operator>(const mess_event&a,const mess_event&b)
+ {
+-	return a.event_start()>b.event_start();
++    if (a.event_start()!=b.event_start()) return a.event_start()>b.event_start();
++    // In an exclusive-subnet experiment, unrelated queues must not choose a
++    // different router/credit order at the same timestamp. Keep the legacy
++    // ordering unless the experiment explicitly enables canonical phases.
++    static const bool canonical = [] {
++        const char *value=std::getenv("LEGOSIM_V2_NOI_CANONICAL_EVENTS");
++        return value && std::atoi(value)!=0;
++    }();
++    if (!canonical) return false;
++    auto phase=[](mess_type type) { return type==ROUTER_ ? 100 : static_cast<int>(type); };
++    return phase(a.event_type())>phase(b.event_type());
+ }
+ 
+ mess_queue * mess_queue::m_pointer_ = nullptr;
+@@ -41,34 +56,79 @@ string mess_queue:: mess_error_ =
+ //commented at 2020-3
+ //主循环，不断循环处理消息
+ void mess_queue::simulator() {
++    using Clock = std::chrono::steady_clock;
++    const auto execution_start = Clock::now();
+ 	//changed at 2020-5-23
+ 	//static uint64_t wireMsgCnt=0,creditMsgCnt=0;
+ 	//time_type report_t = 0;
+ 	time_type report_t=TIME_0;
+ 	long total_incoming = 0;
++	time_type sync_limit_time = TIME_0;
++	bool updated;
++
++	// 添加计时变量
++	struct timespec last_sync_time, current_time;
++	time_type total_sync_time = TIME_0;
++	bool first_sync = true;
++
+ 	setInitEvent();
+ 	//修改此循环
+ 	//when mess queue is not empty and simulation deadline has not reach
+ 	while(m_q_.size() > 0 && (current_time_ <= (configuration
+ 					::ap().sim_length()))) {
++		/// changed by loong at 2026-2-27
++		if (m_q_.top().event_start() >= (sync_limit_time - S_ELPS_) || sim_foundation::wsf().getStopFlag()) {
++			// 记录当前时间（上一次sync返回后的时间）
++			if (!first_sync) {
++				clock_gettime(CLOCK_MONOTONIC, &current_time);
++				double elapsed_time = (current_time.tv_sec - last_sync_time.tv_sec) * 1e9 + (current_time.tv_nsec - last_sync_time.tv_nsec);
++				total_sync_time += elapsed_time;
++				std::cout << "[loong] Time between sync calls: " << (long)elapsed_time << " ns" << std::endl;
++			}
++
++            const auto wait_start = Clock::now();
++			InterChiplet::SyncCommandResult sync_res = InterChiplet::cycleSync(static_cast<InterChiplet::TimeType>(std::ceil(current_time_ - S_ELPS_)));
++
++            sim_foundation::wsf().noteSyncWait(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-wait_start).count());
++
++			// 记录sync返回后的时间
++			clock_gettime(CLOCK_MONOTONIC, &last_sync_time);
++			first_sync = false;
++
++			sync_limit_time = sync_res.m_cycle_req == 0 ? configuration::ap().sim_length() : sync_res.m_cycle_req;
++			sim_foundation::wsf().clearStopFlag();
++			sim_foundation::wsf().init_file();
++            sim_foundation::wsf().reload_domains();
++			// if (current_time_ == TIME_0) sim_foundation::wsf().init_file();
++			// else sim_foundation::wsf().readTraceFile();
++			std::cout << "[loong] Sync at cycle " << (long)current_time_ << ", next sync limit time: " << sync_res.m_cycle_req << std::endl;
++		}
++
++        if (m_q_.top().event_start() >= sync_limit_time - S_ELPS_ &&
++            sync_limit_time < configuration::ap().sim_length()) continue;
++
+ 		//changed at 2021-10-26
+ 		//mess_event current_message = * get_message();
+ 		mess_event current_message=get_message();
+ 		//changed at 2020-5-23
+ 		//输出日志
+ 		//logfile<<current_message;
+-		if(current_message.event_type()==WIRE_||current_message.event_type()==CREDIT_){
+-			logfile<<"\tFrom Router "<<current_message.src()
+-				<<" to Router "<<current_message.des()
+-				<<" Port "<<current_message.pc()
+-				<<" Virtual Channel "<<current_message.vc()<<endl;
+-		}
++		// if(current_message.event_type()==WIRE_||current_message.event_type()==CREDIT_){
++		// 	logfile<<"\tFrom Router "<<current_message.src()
++		// 		<<" to Router "<<current_message.des()
++		// 		<<" Port "<<current_message.pc()
++		// 		<<" Virtual Channel "<<current_message.vc()<<endl;
++		// }
+ 		remove_top_message();
++		if (!(current_time_ <= ((current_message.event_start()) + S_ELPS_))) {
++			std::cout << "current_time_: " << (long)current_time_ << " event_start(): " << (long)current_message.event_start() << std::endl;
++		}
+ 		//保证当前时间小于或等于事件开始时间
+ 		Sassert(static_cast<bool>(current_time_ <= ((current_message.
+ 					event_start()) + S_ELPS_)));
+ 		//if(current_time_>current_message.event_start()+S_ELPS_)continue;
+ 		current_time_ = current_message.event_start();
++		// std::cout << "[loong] current_message type: " << current_message.event_type() << ", current time: " << (long)current_time_ << std::endl;
+ 
+ 		//if(current_time_ > report_t) {
+ 		//   cout<<"Current time: "<<current_time_<<" Incoming packets: "
+@@ -86,6 +146,7 @@ void mess_queue::simulator() {
+ 
+ 			case EVG_ ://读取轨迹文件的下一条记录
+ 				//TODO: 改为读取外部输入
++				sim_foundation::wsf().setTopIsEVG(false);
+ 				sim_foundation::wsf().receive_EVG_message(current_message);
+ 				total_incoming ++;
+ 			break;
+@@ -117,7 +178,7 @@ void mess_queue::simulator() {
+ 
+ 		// TODO: Quick path
+ 		// If there is no package in the network, directly jump to next EVG event.
+-		if (total_incoming == total_finished_)
++		if (total_incoming == total_finished_ && !sim_foundation::wsf().getStopFlag())
+ 		{
+ 			// Copy events to temp event queue, except ROUTER event.
+ 			std::vector<mess_event> temp_event_queue;
+@@ -166,11 +227,12 @@ void mess_queue::simulator() {
+ 			{
+ 				// Add new ROUTER event.
+ 				double t = (first_event_time - first_router_event_time) / PIPE_DELAY_;
+-				double new_router_event_time = first_router_event_time + round(t) * PIPE_DELAY_;
++				double new_router_event_time = first_router_event_time + floor(t) * PIPE_DELAY_;
++                new_router_event_time = std::min(new_router_event_time, sync_limit_time);
+ 
+ 				m_q_.push(mess_event(new_router_event_time, ROUTER_));
+ 				current_time_ = new_router_event_time;
+-				std::cout << "Direct Forward to cycle: " << current_time_ << " (" << t << ")" << std::endl;
++				std::cout << "Direct Forward to cycle: " << (long)current_time_ << " (" << t << ")" << std::endl;
+ 			}
+ 			else
+ 			{
+@@ -182,7 +244,15 @@ void mess_queue::simulator() {
+ 				}
+ 			}
+ 		}
+-	} 
++	}
++
++    sim_foundation::wsf().noteElapsed(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-execution_start).count());
++
++	// 输出总的时间开销统计
++	if (!first_sync) {
++		std::cout << "[loong] Total time between InterChiplet::cycleSync calls: " << (long)total_sync_time << " ns" << std::endl;
++		// std::cout << "[loong] Average time between sync calls: " << (total_sync_time / (first_sync ? 1 : (total_sync_time > 0 ? 1 : 1))) << " ns" << std::endl;
++	}
+ }
+ 
+ void mess_queue::setInitEvent()
+@@ -232,3 +302,26 @@ void mess_queue::update_EVG_cycle(time_type a)
+ 		add_message(mess_event(a,EVG_));
+ 	}
+ }
++
++void mess_queue::reschedule_EVG_event(time_type new_time) {
++    // 创建一个临时队列来保存所有非EVG事件
++    std::vector<mess_event> temp_queue;
++
++    // 遍历当前队列，移除所有EVG事件
++    while (!m_q_.empty()) {
++        mess_event event = m_q_.top();
++        m_q_.pop();
++
++        if (event.event_type() != EVG_) {
++            temp_queue.push_back(event);
++        }
++    }
++
++    // 将非EVG事件重新插入队列
++    for (const auto& event : temp_queue) {
++        m_q_.push(event);
++    }
++
++    // 插入新的EVG事件
++    add_message(mess_event(new_time, EVG_));
++}
+diff --git a/mess_queue.h b/mess_queue.h
+index 553e6e3..e85183d 100644
+--- a/mess_queue.h
++++ b/mess_queue.h
+@@ -6,6 +6,7 @@
+ #include "configuration.h"
+ #include "sim_foundation.h"
+ #include "mess_event.h"
++#include "net_parallel.h"
+ #include <exception>
+ #include <set>
+ #include <cmath>
+@@ -68,7 +69,7 @@ class mess_queue {
+ 
+ 		long total_finished() {return total_finished_;}
+ 		long total_finished() const {return total_finished_;}
+-		void TotFin_inc() {total_finished_++;}
++		void TotFin_inc() { if (!defer_finished()) total_finished_++; }
+ 
+ 		//changed at 2021-10-26
+ 		//iterator get_message() {return m_q_.begin();}
+@@ -85,6 +86,7 @@ class mess_queue {
+ 		size_type message_queue_size() const {return m_q_.size();}
+ 		void add_message(const mess_event & x) 
+ 		{
++			if (defer_event(x)) return;
+ 			mess_counter_++;
+ 			//m_q_.insert(x);
+ 			m_q_.push(x);
+@@ -95,5 +97,7 @@ class mess_queue {
+ 		void setInitEvent();
+ 
+ 		void update_EVG_cycle(time_type a);
++
++		void reschedule_EVG_event(time_type new_time);
+ };
+ #endif
+diff --git a/net_parallel.cc b/net_parallel.cc
+new file mode 100644
+index 0000000..151c457
+--- /dev/null
++++ b/net_parallel.cc
+@@ -0,0 +1,54 @@
++#include "net_parallel.h"
++
++thread_local std::vector<RouterEffect> *router_effects = nullptr;
++bool defer_event(const mess_event &e) {
++    if (!router_effects) return false;
++    router_effects->emplace_back(e); return true;
++}
++bool defer_protocol(time_type t, const flit_template &f) {
++    if (!router_effects) return false;
++    router_effects->emplace_back(t, f); return true;
++}
++bool defer_finished() {
++    if (!router_effects) return false;
++    router_effects->emplace_back(); return true;
++}
++
++RouterPool::RouterPool(unsigned n) {
++    for (unsigned i = 0; i < n; ++i) threads_.emplace_back(&RouterPool::work, this);
++}
++RouterPool::~RouterPool() {
++    { std::lock_guard<std::mutex> lock(mutex_); stopping_ = true; }
++    ready_.notify_all();
++    for (auto &thread : threads_) thread.join();
++}
++void RouterPool::run(unsigned n, const std::function<void(unsigned)> &fn) {
++    if (threads_.empty() || n < 2) {
++        for (unsigned i = 0; i < n; ++i) fn(i);
++        return;
++    }
++    std::unique_lock<std::mutex> lock(mutex_);
++    fn_ = fn; jobs_ = n; next_ = 0; waiting_ = threads_.size(); ++epoch_;
++    ready_.notify_all();
++    done_.wait(lock, [this] { return waiting_ == 0; });
++    fn_ = nullptr;
++}
++void RouterPool::work() {
++    unsigned seen = 0;
++    std::unique_lock<std::mutex> lock(mutex_);
++    while (true) {
++        ready_.wait(lock, [this, seen] { return stopping_ || epoch_ != seen; });
++        if (stopping_) return;
++        seen = epoch_;
++        while (next_ < jobs_) {
++            unsigned job = next_++;
++            lock.unlock();
++            unsigned active = ++active_, peak = peak_.load();
++            while (peak < active && !peak_.compare_exchange_weak(peak, active)) {}
++            fn_(job);
++            --active_;
++            lock.lock();
++        }
++        if (--waiting_ == 0) done_.notify_one();
++    }
++}
+diff --git a/net_parallel.h b/net_parallel.h
+new file mode 100644
+index 0000000..92c2492
+--- /dev/null
++++ b/net_parallel.h
+@@ -0,0 +1,44 @@
++#pragma once
++
++#include <condition_variable>
++#include <atomic>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include <vector>
++#include "mess_event.h"
++
++// Workers never mutate the scheduler or protocol engine. Effects retain the
++// original router-id / program order and are replayed by the scheduler.
++struct RouterEffect {
++    enum Kind { EVENT, PROTOCOL, FINISHED } kind;
++    mess_event event;
++    time_type time;
++    flit_template flit;
++    explicit RouterEffect(const mess_event &e) : kind(EVENT), event(e), time(0) {}
++    RouterEffect(time_type t, const flit_template &f)
++        : kind(PROTOCOL), event(0, ROUTER_), time(t), flit(f) {}
++    RouterEffect() : kind(FINISHED), event(0, ROUTER_), time(0) {}
++};
++extern thread_local std::vector<RouterEffect> *router_effects;
++bool defer_event(const mess_event &event);
++bool defer_protocol(time_type time, const flit_template &flit);
++bool defer_finished();
++
++class RouterPool {
++  public:
++    explicit RouterPool(unsigned workers);
++    ~RouterPool();
++    void run(unsigned jobs, const std::function<void(unsigned)> &fn);
++    unsigned size() const { return threads_.size(); }
++    unsigned peakActive() const { return peak_.load(); }
++  private:
++    void work();
++    std::mutex mutex_;
++    std::condition_variable ready_, done_;
++    std::vector<std::thread> threads_;
++    std::function<void(unsigned)> fn_;
++    unsigned epoch_ = 0, next_ = 0, jobs_ = 0, waiting_ = 0;
++    bool stopping_ = false;
++    std::atomic<unsigned> active_{0}, peak_{0};
++};
+diff --git a/sim_foundation.cc b/sim_foundation.cc
+index 6ab203b..d8b7d5d 100644
+--- a/sim_foundation.cc
++++ b/sim_foundation.cc
+@@ -8,6 +8,9 @@
+ #include <sstream>
+ #include <cstring>
+ #include<algorithm>
++#include <cstdlib>
++#include <limits>
++#include <stdexcept>
+ 
+ #include"changes/global.h"
+ #include"changes/router.h"
+@@ -25,7 +28,10 @@ sim_foundation::sim_foundation():
+ 	packet_counter_(0)/* ,
+ 	inFile_() */,
+ 	//changed at 2024-6-3
+-	proto_engine_()
++	proto_engine_(),
++	/// changed by loong at 2026-2-27
++	stop_flag_(false),
++	top_is_evg_(false)
+ 
+ {
+ 	s_f_ = this;
+@@ -90,7 +96,31 @@ sim_foundation::sim_foundation():
+ 			Sassert(false);
+ 		}
+ 	}
+-	init_file();
++    const char *workers = std::getenv("LEGOSIM_V2_NOI_WORKERS");
++    requested_workers_ = workers ? std::atoi(workers) : 0;
++    if (requested_workers_ < 0 || requested_workers_ > 256)
++        throw std::runtime_error("LEGOSIM_V2_NOI_WORKERS must be in [0,256]");
++    const char *mapping = std::getenv("LEGOSIM_V2_NOI_PARTITION_FILE");
++    if (mapping) partition_path_ = mapping;
++    router_outputs_.resize(router_counter_);
++    router_groups_.resize(1);
++    active_router_mask_.assign(router_counter_,1);
++    if(const char *rectangle=std::getenv("LEGOSIM_V2_NOI_ACTIVE_RECT")) {
++        std::istringstream fields(rectangle);long x0,y0,x1,y1;std::string extra;
++        if(!(fields>>x0>>y0>>x1>>y1) || fields>>extra || cube_size_!=2 ||
++           configuration::ap().routing_alg()!=XY_ || requested_workers_!=1 ||
++           x0<0 || y0<0 || x0>x1 || y0>y1 || x1>=ary_size_ || y1>=ary_size_)
++            throw std::runtime_error("invalid static router rectangle (requires XY and one scheduler)");
++        restricted_routers_=true;
++        for(long id=0;id<router_counter_;++id)
++            active_router_mask_[id]=id/ary_size_>=x0 && id/ary_size_<=x1 && id%ary_size_>=y0 && id%ary_size_<=y1;
++    }
++    for(long id=0;id<router_counter_;++id) if(active_router_mask_[id]) active_router_ids_.push_back(id);
++    router_groups_[0]=active_router_ids_;
++    if (requested_workers_ > 1 && cube_size_ == 2 && configuration::ap().routing_alg() == XY_)
++        router_pool_.reset(new RouterPool(requested_workers_));
++    reload_domains();
++	// init_file();
+ }
+ 
+ inline void readAddress(add_type&add,ifstream&ifs,size_t dimension)
+@@ -111,12 +141,13 @@ void readPacket(SPacket&packet,ifstream&ifs,size_t dimension)
+ 	}
+ }
+ //一下子把所有轨迹读入内存
+-void sim_foundation::readTraceFile()
++// void sim_foundation::readTraceFile()
++int sim_foundation::readTraceFile()
+ {
+ 	// Sample trace file.
+ 	if (!configuration::wap().sync_protocol_enable())
+ 	{
+-		ifstream traceFile(configuration::wap().trace_fname().c_str());
++		// ifstream traceFile(configuration::wap().trace_fname().c_str());
+ 		SPacket packet;
+ 		size_t cnt=0;
+ 		//注入时间，源地址，目的地址，数据包大小
+@@ -139,24 +170,31 @@ void sim_foundation::readTraceFile()
+ 			packet.destinationAddress.clear();
+ 		}
+ 		cout<<"Packet count: "<<cnt<<endl;
++		return cnt;
+ 	}
+ 	// Synchronization protocol trace file.
+ 	else
+ 	{
+-		ifstream traceFile(configuration::wap().trace_fname().c_str());
++		// ifstream traceFile(configuration::wap().trace_fname().c_str());
+ 		ProtoPacket packet;
+ 		size_t cnt = 0;
++		static size_t packet_id = 0;
++		traceFile.clear();
+ 		while(traceFile >> packet.srcTime >> packet.dstTime)
+ 		{
+ 			//readPacket(packet,traceFile,cube_size_);
+ 			readAddress(packet.sourceAddress,traceFile,cube_size_);
+ 			readAddress(packet.destinationAddress,traceFile,cube_size_);
+ 			traceFile >> packet.packetSize >> packet.protoDesc;
+-			packet.id=cnt;
++			packet.id=packet_id++;
+ #ifdef FILTERING
+ 			if(packet.startTime>=START_TIME){
+ #endif
+ 			// TODO
++            check_active_address(packet.sourceAddress);
++            check_active_address(packet.destinationAddress);
++            if(restricted_routers_ && packet.protoDesc!=0)
++                throw std::runtime_error("special protocol in a static network domain");
+ 			SPacket spacket = proto_engine_.add_trans(packet);
+ 			inputTrace(spacket);
+ 			router(packet.sourceAddress).inputTrace(spacket);
+@@ -164,10 +202,12 @@ void sim_foundation::readTraceFile()
+ #ifdef FILTERING
+ 			}
+ #endif
++			// cout << "[loong] " << (long)packet.srcTime << " " << (long)packet.dstTime << " " << packet.packetSize << " " << packet.protoDesc << endl;
+ 			packet.sourceAddress.clear();
+ 			packet.destinationAddress.clear();
+ 		}
+ 		cout<<"Transaction count: "<<cnt<<endl;
++		return cnt;
+ 	}
+ }
+ 
+@@ -175,16 +215,43 @@ void sim_foundation::readTraceFile()
+ //changed at 2021-10-26
+ void sim_foundation::init_file()
+ {
+-	readTraceFile();
+-	/* inFile_.open(configuration::wap().trace_fname().c_str());
+-    if(!inFile_) {
+-       cerr<<"Can not open source file."<<endl;
+-       assert(0);
+-    } */
+-    //time_type event_time_t;
+-	//inFile_ >> event_time_t;
+-	mess_queue::wm_pointer().add_message(mess_event(
+-						/* event_time_t */inputTraces.front().startTime, EVG_));
++	if (!traceFile.is_open()) {
++		traceFile.open(configuration::wap().trace_fname().c_str());
++		if(!traceFile) {
++			cerr<<"Can not open source file."<<endl;
++			assert(0);
++		}
++	}
++
++	int res = readTraceFile();
++
++	// 如果读取到了新的trace，需要重新安排EVG事件
++	// if (res > 0) {
++	// 	// 找到所有trace中最小的startTime
++	// 	time_type earliest_time = inputTraces.front().startTime;
++	// 	for (const auto& trace : inputTraces) {
++	// 		if (trace.startTime < earliest_time) {
++	// 			earliest_time = trace.startTime;
++	// 		}
++	// 	}
++
++	// 	// 如果之前已经有EVG事件，需要重新安排
++	// 	if (top_is_evg_) {
++	// 		// 调用重新安排EVG事件的方法
++	// 		mess_queue::wm_pointer().reschedule_EVG_event(earliest_time);
++	// 	} else {
++	// 		// 首次读取的情况
++	// 		mess_queue::wm_pointer().add_message(mess_event(earliest_time, EVG_));
++	// 		top_is_evg_ = true;
++	// 	}
++	// }
++	while(!inputTraces.empty()) {
++        mess_queue::wm_pointer().add_message(mess_event(
++                /* event_time_t */ inputTraces.front().startTime, EVG_,
++                inputTraces.front().sourceAddress,
++                inputTraces.front().destinationAddress));
++        inputTraces.erase(inputTraces.begin());
++	}
+ }
+ //***************************************************************************//
+ ostream& operator<<(ostream& os, const sim_foundation& sf)
+@@ -204,10 +271,18 @@ ostream& operator<<(ostream& os, const sim_foundation& sf)
+ 
+ //***************************************************************************//
+ 
++void sim_foundation::check_active_address(const add_type &address) const {
++    if(!restricted_routers_)return;
++    if(address.size()!=2 || address[0]<0 || address[1]<0 || address[0]>=ary_size_ || address[1]>=ary_size_ ||
++       !active_router_mask_[address[0]*ary_size_+address[1]])
++        throw std::runtime_error("router access escaped its static physical domain");
++}
++
+ //karel: get the sim_router_template by add_type.
+ //changed at 2022-4-3
+ /*sim_router_template*/CRouter & sim_foundation::router(const add_type & a) 
+ {
++    check_active_address(a);
+ 	add_type::const_iterator first = a.begin();
+ 	add_type::const_iterator last = a.end();
+ 	long i = (* first); first++;
+@@ -222,6 +297,7 @@ ostream& operator<<(ostream& os, const sim_foundation& sf)
+ const /*sim_router_template*/CRouter & sim_foundation::router(const 
+ 			add_type & a) const 
+ {
++    check_active_address(a);
+ 	add_type::const_iterator first = a.begin();
+ 	add_type::const_iterator last = a.end();
+ 	long i = (* first); first ++;
+@@ -254,7 +330,9 @@ void sim_foundation::receive_EVG_message(mess_event mesg)
+ 	}
+ 	inFile_ >> pack_size_t;
+ 	Sassert(!inFile_.eof()); */
+-	router(/* sor_addr_t */inputTraces.front().sourceAddress).receive_packet();
++	// std::cout << "[loong] receive packet with source address: " << inputTraces.front().sourceAddress[0] << " " << inputTraces.front().sourceAddress[1] << ", packet id: " << inputTraces.front().id << std::endl;
++	// router(/* sor_addr_t */inputTraces.front().sourceAddress).receive_packet();
++	router(/* sor_addr_t */mesg.src()).receive_packet();
+ 	packet_counter_++;
+ 
+ 	//下一个外部数据包的时间
+@@ -266,8 +344,13 @@ void sim_foundation::receive_EVG_message(mess_event mesg)
+ 						event_time_t, EVG_));
+ 		}
+ 	} */
+-	inputTraces.erase(inputTraces.begin());
+-	if(!inputTraces.empty())mess_queue::wm_pointer().add_message(mess_event(inputTraces.front().startTime,EVG_));
++	// std::cout << "[loong] erase front trace with src_time: " << (long)inputTraces.begin()->startTime << std::endl;
++	// inputTraces.erase(inputTraces.begin());
++	// if(!inputTraces.empty()) {
++	// 	mess_queue::wm_pointer().add_message(mess_event(inputTraces.front().startTime,EVG_));
++	// 	top_is_evg_ = true;
++	// 	// std::cout << "[loong] add new message with src_time: " << (long)inputTraces.front().startTime << std::endl;
++	// }
+ }
+ //***************************************************************************//
+ //evaluate the address
+@@ -293,9 +376,7 @@ void sim_foundation::receive_ROUTER_message(mess_event mesg)
+ 	time_type p=mesg.getRoutingPeriod();
+ 	mess_queue::wm_pointer().add_message(mess_event(mesg.event_start()+p,ROUTER_,p));
+ 
+-	for(long i = 0; i < router_counter_; i++) {
+-		inter_network_[i].router_sim_pwr(p);
+-	}
++    advance_router_groups(p);
+ }
+ 
+ //***************************************************************************//
+@@ -320,6 +401,7 @@ void sim_foundation::receive_CREDIT_message(mess_event mesg)
+ //***************************************************************************//
+ void sim_foundation::simulation_results()
+ {
++    dump_parallel_stats();
+ 	//changed at 2022-4-3
+ 	/* vector<sim_router_template>::const_iterator first = 
+ 							inter_network_.begin();
+diff --git a/sim_foundation.h b/sim_foundation.h
+index 0c6be90..84ace3a 100644
+--- a/sim_foundation.h
++++ b/sim_foundation.h
+@@ -1,97 +1,136 @@
+-#ifndef SIM_FOUNDATION_
+-#define SIM_FOUNDATION_
+-
+-#include "sim_router.h"
+-#include "flit.h"
+-#include "mess_event.h"
+-#include <vector>
+-#include "configuration.h"
+-#include "SRGen.h"
+-#include <exception>
+-#include <utility>
+-#include <map>
+-#include <functional>
+-#include <iostream>
+-#include <fstream>
+-
+-//changed at 2020-4-20
+-#include"changes/router.h"
+-#include"sim_protoengine.h"
+-
+-class sim_foundation {
+-
+-	friend ostream& operator<<(ostream&, const sim_foundation&);
+-
+-	private:
+-		//changed at 2022-4-3
+-		//改为继承关系
+-		//vector<sim_router_template> inter_network_;
+-		std::vector<CRouter>inter_network_;
+-		long ary_size_;//每个维度下的尺寸
+-		long cube_size_;//维度
+-		long router_counter_;//路由器总数
+-		long packet_counter_;
+-		//changed at 2024-6-3
+-		ProtoEngine proto_engine_;
+-
+-		static string file_name_;
+-		static sim_foundation * s_f_;
+-
+-	public:
+-		//changed at 2021-10-26
+-		//将文件流改为队列，以提高速度
+-		//ifstream inFile_;
+-		std::vector<SPacket>inputTraces;
+-
+-	public:
+-		class file_error: public exception {
+-			public:
+-				file_error(const string & err) : what_(err) {}
+-				virtual const char * what() const throw() {return what_.c_str();}
+-				virtual ~file_error() throw();
+-
+-			private:
+-				string what_;
+-		};
+-
+-		static const sim_foundation & sf() {return *s_f_;}
+-		static sim_foundation & wsf() {return *s_f_;}
+-		sim_foundation();
+-		~sim_foundation(){s_f_ = nullptr;}
+-		long ary_size() const {return ary_size_;}
+-		long cube_size() const {return cube_size_;}
+-		long packet_counter() {return packet_counter_;}
+-		long packet_counter() const {return packet_counter_;}
+-
+-		//changed at 2022-4-3
+-		vector</*sim_router_template*/CRouter> & inter_network() {return inter_network_;}
+-		const vector</*sim_router_template*/CRouter> & inter_network() const
+-	   												{return inter_network_;}
+-		/*sim_router_template*/CRouter & router(const add_type& a);
+-		const /*sim_router_template*/CRouter & router(const add_type& a) const;
+-		ProtoEngine& protoEngine() { return proto_engine_; }
+-		const ProtoEngine& protoEngine() const { return proto_engine_; }
+-		bool valid_address(const add_type & a) const;
+-
+-		void receive_EVG_message(mess_event mesg);
+-		void receive_ROUTER_message(mess_event mesg);
+-		void receive_WIRE_message(mess_event mesg);
+-		void receive_CREDIT_message(mess_event mesg);
+-		//changed at 2022-4-20
+-		void receive_RECONFIGURATION_message(const mess_event&msg);
+-
+-		void router_power_exchange();
+-		
+-		void simulation_results();
+-		void simulation_check();
+-
+-		void init_file();
+-
+-		//changed at 2021-10-26
+-		void readTraceFile();
+-
+-		void inputTrace(const SPacket&packet);
+-};
+-
+-void readPacket(SPacket&packet,std::ifstream&ifs,size_t dimension);
+-#endif
++#ifndef SIM_FOUNDATION_
++#define SIM_FOUNDATION_
++
++#include "sim_router.h"
++#include "flit.h"
++#include "mess_event.h"
++#include <vector>
++#include "configuration.h"
++#include "SRGen.h"
++#include <exception>
++#include <utility>
++#include <map>
++#include <functional>
++#include <iostream>
++#include <fstream>
++#include <memory>
++#include "net_parallel.h"
++
++//changed at 2020-4-20
++#include"changes/router.h"
++#include"sim_protoengine.h"
++
++class sim_foundation {
++
++	friend ostream& operator<<(ostream&, const sim_foundation&);
++
++	private:
++		//changed at 2022-4-3
++		//改为继承关系
++		//vector<sim_router_template> inter_network_;
++		std::vector<CRouter>inter_network_;
++		long ary_size_;//每个维度下的尺寸
++		long cube_size_;//维度
++		long router_counter_;//路由器总数
++		long packet_counter_;
++        std::unique_ptr<RouterPool> router_pool_;
++        std::vector<std::vector<long> > router_groups_;
++        std::vector<std::vector<RouterEffect> > router_outputs_;
++        long logical_domain_count_ = 1;
++        long partition_version_ = -1;
++        long partition_loads_ = 0, parallel_rounds_ = 0, serial_rounds_ = 0;
++        long router_tasks_ = 0;
++        unsigned long long network_elapsed_ns_ = 0, sync_wait_ns_ = 0, sync_calls_ = 0;
++        int requested_workers_ = 0;
++        bool restricted_routers_ = false;
++        std::vector<long> active_router_ids_;
++        std::vector<char> active_router_mask_;
++        void check_active_address(const add_type &address) const;
++        std::string partition_path_;
++        void advance_router_groups(time_type period);
++        void dump_parallel_stats() const;
++
++		//changed at 2024-6-3
++		ProtoEngine proto_engine_;
++
++		static string file_name_;
++		static sim_foundation * s_f_;
++
++		/// changed by loong at 2026-2-27
++		bool stop_flag_;
++		// std::string tmp_delay_;
++		bool top_is_evg_;
++
++	public:
++        void noteSyncWait(unsigned long long ns) { sync_wait_ns_ += ns; ++sync_calls_; }
++        void noteElapsed(unsigned long long ns) { network_elapsed_ns_ = ns; }
++		//changed at 2021-10-26
++		//将文件流改为队列，以提高速度
++		ifstream traceFile;
++		std::vector<SPacket>inputTraces;
++
++	public:
++		class file_error: public exception {
++			public:
++				file_error(const string & err) : what_(err) {}
++				virtual const char * what() const throw() {return what_.c_str();}
++				virtual ~file_error() throw();
++
++			private:
++				string what_;
++		};
++
++		static const sim_foundation & sf() {return *s_f_;}
++		static sim_foundation & wsf() {return *s_f_;}
++		sim_foundation();
++		~sim_foundation() {
++			if (traceFile.is_open()) traceFile.close();
++			s_f_ = nullptr;
++		}
++		long ary_size() const {return ary_size_;}
++		long cube_size() const {return cube_size_;}
++		long packet_counter() {return packet_counter_;}
++		long packet_counter() const {return packet_counter_;}
++
++		//changed at 2022-4-3
++		vector</*sim_router_template*/CRouter> & inter_network() {return inter_network_;}
++		const vector</*sim_router_template*/CRouter> & inter_network() const
++{return inter_network_;}
++		/*sim_router_template*/CRouter & router(const add_type& a);
++		const /*sim_router_template*/CRouter & router(const add_type& a) const;
++		ProtoEngine& protoEngine() { return proto_engine_; }
++		const ProtoEngine& protoEngine() const { return proto_engine_; }
++		bool valid_address(const add_type & a) const;
++
++		void receive_EVG_message(mess_event mesg);
++		void receive_ROUTER_message(mess_event mesg);
++		void receive_WIRE_message(mess_event mesg);
++		void receive_CREDIT_message(mess_event mesg);
++		//changed at 2022-4-20
++		void receive_RECONFIGURATION_message(const mess_event&msg);
++
++		void router_power_exchange();
++
++		void simulation_results();
++		void simulation_check();
++
++		void init_file();
++        void reload_domains();
++
++		//changed at 2021-10-26
++		// void readTraceFile();
++		int readTraceFile();
++
++		void inputTrace(const SPacket&packet);
++
++		/// changed by loong at 2026-2-27
++		void setStopFlag() { stop_flag_ = true; }
++		void clearStopFlag() { stop_flag_ = false; }
++		bool getStopFlag() const { return stop_flag_; }
++
++		void setTopIsEVG(bool is_evg) { top_is_evg_ = is_evg; }
++		bool getTopIsEVG() const { return top_is_evg_; }
++};
++
++void readPacket(SPacket&packet,std::ifstream&ifs,size_t dimension);
++#endif
+diff --git a/sim_protoengine.cc b/sim_protoengine.cc
+index 3772543..17dc0c9 100644
+--- a/sim_protoengine.cc
++++ b/sim_protoengine.cc
+@@ -4,6 +4,12 @@
+ #include "mess_queue.h"
+ #include "sim_foundation.h"
+ 
++/// changed by loong at 2026-3-3
++#include <fcntl.h>
++#include <sstream>
++#include <stdexcept>
++#include <cmath>
++
+ #define SPD_LAUNCH 0x10000
+ #define SPD_BARRIER 0x20000
+ #define SPD_LOCK 0x40000
+@@ -32,32 +38,68 @@ SPacket ProtoEngine::add_trans(const ProtoPacket& trans) {
+     return packet;
+ }
+ 
++void ProtoEngine::note_injected(time_type a, const flit_template &flit) {
++    const auto trans = get_trans(flit.getPacketId());
++    if (trans == trans_list_.end()) throw std::runtime_error("Unknown injected transaction");
++    // ACK protocols change state on receipt, never while injecting the data/ACK.
++    if (trans->protoDesc & (SPD_LAUNCH | SPD_BARRIER | SPD_LOCK | SPD_UNLOCK)) return;
++    update_trans(a, flit);
++}
++
+ void ProtoEngine::update_trans(time_type a, const flit_template& flit) {
++    if (defer_protocol(a, flit)) return;
+     std::vector<ProtoStateMachine>::iterator trans_it = get_trans(flit.getPacketId());
+ 
+-    trans_it->packetDelay.push_back(flit.send_finish_time() - flit.start_time());
+-    trans_it->packetDelay.push_back(a - flit.start_time());
++    // trans_it->packetDelay.push_back(flit.send_finish_time() - flit.start_time());
++    // trans_it->packetDelay.push_back(a - flit.start_time());
+ 
+     if (trans_it->protoDesc & (SPD_LAUNCH | SPD_BARRIER | SPD_LOCK | SPD_UNLOCK)) { // Launch
++        if (trans_it->packetDelay.empty()) trans_it->packetDelay.resize(2, 0.0);
+         update_trans_ack_at_receive_time(a, *trans_it);
+     } else {
+         update_trans_normal(a, *trans_it);
+     }
+-
+-    if (trans_it->status == ProtoStateMachine::DONE) {
+-        static ofstream ofs(configuration::wap().delayinfo_fname().c_str());
+-        ofs << (long)trans_it->srcTime << ' '
++    // std::cout << "[loong] Inside update_trans(), trans id: " << trans_it->id << ", with status: " << trans_it->status << ", with startTime: " << (long)trans_it->srcTime << std::endl;
++    if (trans_it->status == ProtoStateMachine::INJECTED || trans_it->status == ProtoStateMachine::DONE) {
++        // std::cout << "[loong] dump delay info at stage " << (trans_it->status == ProtoStateMachine::INJECTED ? "INJECTED" : "DONE") << ", with startTime: " << (long)trans_it->srcTime << std::endl;
++        sim_foundation::wsf().setStopFlag();
++        // static ofstream ofs(configuration::wap().delayinfo_fname().c_str());
++        std::stringstream ss;
++        if (trans_it->status == ProtoStateMachine::INJECTED) {
++            trans_it->packetDelay.push_back(flit.send_finish_time() - flit.start_time());
++            trans_it->packetDelay.push_back(0.0);
++        } else {
++            trans_it->packetDelay[0] = 0.0;
++            trans_it->packetDelay[1] = a - ((trans_it->protoDesc & (SPD_LAUNCH | SPD_BARRIER | SPD_LOCK | SPD_UNLOCK)) ? trans_it->srcTime : flit.start_time());
++        }
++        ss << (long)trans_it->srcTime << ' '
+             /* <<a<<' ' */;
+-        for (auto& x : trans_it->sourceAddress) ofs << x << ' ';
+-        for (auto& x : trans_it->destinationAddress) ofs << x << ' ';
+-        ofs << trans_it->protoDesc << ' ' << trans_it->packetDelay.size() << ' ';
+-        for (auto& x : trans_it->packetDelay) ofs << (long)x << ' ';
+-        ofs << endl;
++        for (auto& x : trans_it->sourceAddress) ss << x << ' ';
++        for (auto& x : trans_it->destinationAddress) ss << x << ' ';
++        ss << trans_it->protoDesc << ' ' << trans_it->packetSize << ' ' << trans_it->packetDelay.size() << ' ';
++        for (auto& x : trans_it->packetDelay) ss << static_cast<long>(std::ceil(x - S_ELPS_)) << ' ';
++        ss << endl;
++        if (get_fd() != -1) {
++            if (write(fd, ss.str().c_str(), ss.str().size()) != ss.str().size()) {
++                perror("write");
++            }
++            std::cout << "[loong] dump delay info at time " << (long)a << std::endl;
++        }
+     }
+ }
+ 
+ void ProtoEngine::update_trans_normal(time_type a, ProtoStateMachine& trans) {
+-    trans.status = ProtoStateMachine::DONE;
++    switch (trans.status) {
++        case ProtoStateMachine::DATA_TRANS:
++            trans.status = ProtoStateMachine::INJECTED;
++            break;
++        case ProtoStateMachine::INJECTED:
++            trans.status = ProtoStateMachine::DONE;
++            break;
++        default:
++            // trans.status = ProtoStateMachine::IDLE;
++            break;
++    }
+ }
+ 
+ void ProtoEngine::update_trans_ack_at_receive_time(time_type a, ProtoStateMachine& trans) {
+@@ -76,12 +118,33 @@ void ProtoEngine::update_trans_ack_at_receive_time(time_type a, ProtoStateMachin
+         packet.id = trans.id;
+         std::cout << "ack_to_trans " << packet.startTime << std::endl;
+ 
+-        sim_foundation::wsf().inputTrace(packet);
++        // Schedule exactly one addressed injection; the legacy helper made
++        // an EVG with an empty source and also left a duplicate in inputTraces.
+         sim_foundation::wsf().router(packet.sourceAddress).inputTrace(packet);
+-        mess_queue::wm_pointer().update_EVG_cycle(packet.startTime);
++        mess_queue::wm_pointer().add_message(mess_event(packet.startTime, EVG_,
++            packet.sourceAddress, packet.destinationAddress));
+ 
+         trans.status = ProtoStateMachine::ACK_TRANS;
+     } else {
+         trans.status = ProtoStateMachine::DONE;
+     }
+ }
++
++bool ProtoEngine::parallelSafe() const {
++    // ACK-producing callbacks can mutate a different router in this same tick.
++    for (const auto &trans : trans_list_)
++        if (trans.status != ProtoStateMachine::DONE &&
++            (trans.protoDesc & (SPD_LAUNCH | SPD_BARRIER | SPD_LOCK | SPD_UNLOCK)))
++            return false;
++    return true;
++}
++
++int ProtoEngine::get_fd() {
++    if (fd == -1) {
++        fd = open(configuration::wap().delayinfo_fname().c_str(), O_WRONLY | O_CREAT, 0644);
++        if (fd == -1) {
++            perror("open");
++        }
++    }
++    return fd;
++}
+diff --git a/sim_protoengine.h b/sim_protoengine.h
+index 42b4eb4..df5e239 100644
+--- a/sim_protoengine.h
++++ b/sim_protoengine.h
+@@ -26,7 +26,7 @@ struct ProtoPacket {
+ 
+ class ProtoStateMachine {
+    public:
+-    enum Status { IDLE, PRE_SYNC, DATA_TRANS, ACK_TRANS, POST_SYNC, DONE };
++    enum Status { IDLE, PRE_SYNC, DATA_TRANS, ACK_TRANS, POST_SYNC, DONE, INJECTED };
+ 
+    public:
+     time_type srcTime, dstTime;
+@@ -55,9 +55,16 @@ class ProtoStateMachine {
+ class ProtoEngine {
+    private:
+     vector<ProtoStateMachine> trans_list_;
++    /// changed by loong at 2026-3-3
++    int fd;
+ 
+    public:
+-    ProtoEngine() {}
++    ProtoEngine() : fd(-1) {}
++    ~ProtoEngine() {
++        if (fd != -1) {
++            close(fd);
++        }
++    }
+ 
+     SPacket add_trans(const ProtoPacket& trans);
+ 
+@@ -72,9 +79,13 @@ class ProtoEngine {
+     }
+ 
+     void update_trans(time_type a, const flit_template& flit);
++    void note_injected(time_type a, const flit_template& flit);
+ 
+     void update_trans_ack_at_receive_time(time_type a, ProtoStateMachine& trans);
+     void update_trans_normal(time_type a, ProtoStateMachine& trans);
++
++    bool parallelSafe() const;
++    int get_fd();
+ };
+ 
+ #endif
+diff --git a/sim_router.cc b/sim_router.cc
+index 9ff4fcb..8837675 100644
+--- a/sim_router.cc
++++ b/sim_router.cc
+@@ -90,6 +90,10 @@ sim_router_template::sim_router_template(long a, long b, long c,
+ 																					  packet_counter_(0)/* ,
+ 																					  localinFile_() */
+ {
++    unsigned long long stream_seed = static_cast<unsigned long long>(SRGen::rg().seed());
++    for (long coordinate : e) stream_seed = stream_seed * 6364136223846793005ULL + coordinate + 1;
++    random_stream_.seed(stream_seed);
++    SRGen::ScopedStream rng_scope(random_stream_);
+ 	init_data_.resize(g);
+ 	for (long i = 0; i < g; i++)
+ 	{
+@@ -412,6 +416,7 @@ void sim_router_template::receive_credit(long a, long b)
+ //***************************************************************************//
+ void sim_router_template::receive_packet()
+ {
++    SRGen::ScopedStream rng_scope(random_stream_);
+ 	time_type event_time = mess_queue::m_pointer().current_time();
+ 	long cube_s = sim_foundation::wsf().cube_size();
+ 	//changed at 2021-10-26
+@@ -493,6 +498,7 @@ void sim_router_template::receive_packet()
+ void sim_router_template::inject_packet(long a, add_type &b, add_type &c,
+ 										time_type d, long e,SPacket::TId packet_id)
+ {
++	// std::cout << "[loong] inject_packet(), packet id: " << packet_id << ", with size: " << e << std::endl;
+ 	// if it is the HEADER_ flit choose the shortest waiting vc queue
+ 	// next state, it should choose routing
+ 	VC_type vc_t;
+@@ -568,19 +574,25 @@ void sim_router_template::inject_packet(long a, add_type &b, add_type &c,
+ 			/* input_module_.add_flit(0, (vc_t.first),  
+ 								flit_template(a, HEADER_, b, c, d, flit_data)); */
+ 			flit_template flit(a, e == 1 ? SINGLE : HEADER_, b, c, d, flit_data,packet_id);
+-			flit.set_send_finish(d + l);
++			flit.set_send_finish(mess_queue::m_pointer().current_time() + l);
++			/// changed by loong at 2026-3-5
++			if (flit.type() == SINGLE) {
++			// std::cout << "[loong] hit update_trans() with single flit." << std::endl;
++			sim_foundation::wsf().protoEngine().note_injected(d, flit);}
+ 			input_module_.add_flit(0, vc_t.first, flit);
+ 		}
+ 		else if (l == (e - 1))
+ 		{
+ 			flit_template flit(a, TAIL_, b, c, d, flit_data,packet_id);
+-			flit.set_send_finish(d + l);
++			flit.set_send_finish(mess_queue::m_pointer().current_time() + l);
++			// std::cout << "[loong] hit update_trans() with tail flit, startTime: " << (long)d << std::endl;
++			sim_foundation::wsf().protoEngine().note_injected(d, flit);
+ 			input_module_.add_flit(0, (vc_t.first), flit);
+ 		}
+ 		else
+ 		{
+ 			flit_template flit(a, BODY_, b, c, d, flit_data,packet_id);
+-			flit.set_send_finish(d + l);
++			flit.set_send_finish(mess_queue::m_pointer().current_time() + l);
+ 			input_module_.add_flit(0, (vc_t.first), flit);
+ 		}
+ 		power_module_.power_buffer_write(0, flit_data);
+@@ -1141,6 +1153,9 @@ void sim_router_template::flit_traversal(long i)
+ //receive the flit at the destination router
+ void sim_router_template::accept_flit(time_type a, const flit_template &b)
+ {
++	if (isHeader(b.type())) {
++		// std::cout << "[loong] accept header flit at time: " << (long)a << ", start time: " << (long)b.start_time() << std::endl;
++	}
+ 	//changed at 2024-6-4
+ 	if (configuration::wap().sync_protocol_enable() == false)
+ 	{
+@@ -1168,7 +1183,7 @@ void sim_router_template::accept_flit(time_type a, const flit_template &b)
+ 			mess_queue::wm_pointer().TotFin_inc();
+ 			time_type t = a - b.start_time();
+ 			delay_update(t);
+-
++			// std::cout << "[loong] hit update_trans() at accept_flit(), timeStamp: " << (long)a << std::endl;
+ 			sim_foundation::wsf().protoEngine().update_trans(a, b);
+ 		}
+ 	}
+@@ -1187,6 +1202,7 @@ void sim_router_template::flit_traversal()
+ //routing pipeline stages
+ void sim_router_template::router_sim_pwr(time_type routingPeriod)
+ {
++    SRGen::ScopedStream rng_scope(random_stream_);
+ 	//changed at 2022-4-12
+ 	/* routingTime+=PIPE_DELAY_;
+ 	if(routingTime+S_ELPS_<pipelineStageDelay())return;
+diff --git a/sim_router.h b/sim_router.h
+index b72d713..cb59956 100644
+--- a/sim_router.h
++++ b/sim_router.h
+@@ -7,6 +7,7 @@
+ #include "SRGen.h"
+ #include "configuration.h"
+ #include <vector>
++#include <deque>
+ #include <utility>
+ #include <map>
+ #include <functional>
+@@ -40,7 +41,7 @@ class input_template {
+ 
+ 	private:
+ 		//input buffers: <phy<vc<buffer>>>
+-		vector<vector<vector<flit_template> > > input_;
++		vector<vector<std::deque<flit_template> > > input_;
+ 		//the state of each input vc
+ 		vector<vector<VC_state_type> > states_;
+ 		//the candidate routing vcs
+@@ -54,18 +55,18 @@ class input_template {
+ //---------------------------------------------------------------------------//
+ //---------------------------------------------------------------------------//
+ 	public:
+-		vector<vector<vector<flit_template> > > & input() {return input_;}
+-		const vector<vector<vector<flit_template> > > & input() const 
++		vector<vector<std::deque<flit_template> > > & input() {return input_;}
++		const vector<vector<std::deque<flit_template> > > & input() const 
+ 						   {return input_;}
+-		const vector<flit_template> & input(long a, long b) const 
++		const std::deque<flit_template> & input(long a, long b) const 
+ 							 {return input_[a][b];} 
+-		vector<flit_template> & input(long a, long b) {return input_[a][b];} 
++		std::deque<flit_template> & input(long a, long b) {return input_[a][b];} 
+ //---------------------------------------------------------------------------//
+ 		void add_flit(long a, long b, const flit_template & c)
+ 		{	
+ 			 input_[a][b].push_back(c);}
+ 		void remove_flit(long a, long b)  
+-				 {input_[a][b].erase(input_[a][b].begin());}
++				 {input_[a][b].pop_front();}
+ 
+ 		flit_template & get_flit(long a, long b) 
+ 				{Sassert(input_[a][b].size() > 0);
+@@ -270,6 +271,7 @@ class sim_router_template {
+ 		//changed at 2022-9-22
+ 		static std::unordered_set<flit_template::TPacketId>abandonedPacketIds;
+ 
++		std::mt19937_64 random_stream_;
+ 		//router address
+ 		add_type address_;
+ 		//the input buffer module

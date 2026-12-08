@@ -1,0 +1,11 @@
+sweep,profile_window_cycles,rebuild_period_cycles,figure_normalized_runtime,runtime_relative_to_reference_setting,reference_profile_window_cycles,reference_rebuild_period_cycles
+profile_window,10000,400000,1.00,2.53,40000,400000
+profile_window,20000,400000,1.00,2.53,40000,400000
+profile_window,40000,400000,0.40,1.00,40000,400000
+profile_window,80000,400000,0.46,1.17,40000,400000
+profile_window,160000,400000,0.59,1.48,40000,400000
+rebuild_period,80000,100000,0.68,1.00,80000,400000
+rebuild_period,80000,200000,0.68,1.00,80000,400000
+rebuild_period,80000,400000,0.68,1.00,80000,400000
+rebuild_period,80000,800000,1.00,1.47,80000,400000
+rebuild_period,80000,1600000,1.00,1.47,80000,400000

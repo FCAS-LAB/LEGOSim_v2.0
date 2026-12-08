@@ -1,0 +1,128 @@
+{
+  "phase1": [
+    {
+      "cmd": "$SIMULATOR_ROOT/snipersim/run-sniper",
+      "args": [
+        "--",
+        "$BENCHMARK_ROOT/build/smoke/bin/moe",
+        "1",
+        "2"
+      ],
+      "log": "cpu.1.2.log",
+      "is_to_stdout": false,
+      "clock_rate": 1
+    },
+    {
+      "cmd": "$BENCHMARK_ROOT/build/smoke/bin/dram",
+      "args": [
+        "1",
+        "1"
+      ],
+      "log": "native.1.1.log",
+      "is_to_stdout": false,
+      "clock_rate": 1
+    },
+    {
+      "cmd": "$BENCHMARK_ROOT/build/smoke/bin/moe_cu",
+      "args": [
+        "0",
+        "0"
+      ],
+      "log": "gpu.0.0.log",
+      "is_to_stdout": false,
+      "clock_rate": 1,
+      "pre_copy": "$SIMULATOR_ROOT/gpgpu-sim/configs/tested-cfgs/SM2_GTX480/*"
+    },
+    {
+      "cmd": "$BENCHMARK_ROOT/build/smoke/bin/moe_cu",
+      "args": [
+        "0",
+        "1"
+      ],
+      "log": "gpu.0.1.log",
+      "is_to_stdout": false,
+      "clock_rate": 1,
+      "pre_copy": "$SIMULATOR_ROOT/gpgpu-sim/configs/tested-cfgs/SM2_GTX480/*"
+    },
+    {
+      "cmd": "$BENCHMARK_ROOT/build/smoke/bin/moe_cu",
+      "args": [
+        "0",
+        "2"
+      ],
+      "log": "gpu.0.2.log",
+      "is_to_stdout": false,
+      "clock_rate": 1,
+      "pre_copy": "$SIMULATOR_ROOT/gpgpu-sim/configs/tested-cfgs/SM2_GTX480/*"
+    },
+    {
+      "cmd": "$BENCHMARK_ROOT/build/smoke/bin/moe_cu",
+      "args": [
+        "2",
+        "0"
+      ],
+      "log": "gpu.2.0.log",
+      "is_to_stdout": false,
+      "clock_rate": 1,
+      "pre_copy": "$SIMULATOR_ROOT/gpgpu-sim/configs/tested-cfgs/SM2_GTX480/*"
+    },
+    {
+      "cmd": "$BENCHMARK_ROOT/build/smoke/bin/moe_cu",
+      "args": [
+        "2",
+        "1"
+      ],
+      "log": "gpu.2.1.log",
+      "is_to_stdout": false,
+      "clock_rate": 1,
+      "pre_copy": "$SIMULATOR_ROOT/gpgpu-sim/configs/tested-cfgs/SM2_GTX480/*"
+    },
+    {
+      "cmd": "$BENCHMARK_ROOT/build/smoke/bin/moe_cu",
+      "args": [
+        "2",
+        "2"
+      ],
+      "log": "gpu.2.2.log",
+      "is_to_stdout": false,
+      "clock_rate": 1,
+      "pre_copy": "$SIMULATOR_ROOT/gpgpu-sim/configs/tested-cfgs/SM2_GTX480/*"
+    }
+  ],
+  "phase2": [
+    {
+      "cmd": "$SIMULATOR_ROOT/popnet_chiplet/build/popnet",
+      "args": [
+        "-A",
+        "3",
+        "-c",
+        "2",
+        "-V",
+        "4",
+        "-B",
+        "12",
+        "-O",
+        "12",
+        "-F",
+        "4",
+        "-L",
+        "1000",
+        "-T",
+        "1000000000000",
+        "-r",
+        "1",
+        "-R",
+        "0",
+        "-I",
+        "../noi_bench.txt",
+        "-D",
+        "../noi_trace.txt",
+        "-P"
+      ],
+      "log": "popnet.log",
+      "is_to_stdout": false,
+      "clock_rate": 1,
+      "is_noi": true
+    }
+  ]
+}

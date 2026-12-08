@@ -1,0 +1,666 @@
+diff --git a/common/core/syscall_model.cc b/common/core/syscall_model.cc
+index c336283..5302bbb 100644
+--- a/common/core/syscall_model.cc
++++ b/common/core/syscall_model.cc
+@@ -14,15 +14,24 @@
+ #include "stats.h"
+ #include "syscall_strings.h"
+ #include "circular_log.h"
++#include "dvfs_manager.h"
+ 
+ #include <errno.h>
+ #include <sys/syscall.h>
+ #include <linux/futex.h>
++#include <time.h>
+ 
+ #include "os_compat.h"
+ 
+ #include <boost/algorithm/string.hpp>
+ 
++//changed at 2020-3-27
++#include "../../../interchiplet/includes/pipe_comm.h"
++#include "../../../interchiplet/includes/batch_sync.h"
++#include <unordered_map>
++#include <cstdint>
++#include <map>
++
+ const char *SyscallMdl::futex_names[] =
+ {
+    "FUTEX_WAIT", "FUTEX_WAKE", "FUTEX_FD", "FUTEX_REQUEUE",
+@@ -31,6 +40,15 @@ const char *SyscallMdl::futex_names[] =
+    "FUTEX_CMP_REQUEUE_PI"
+ };
+ 
++//changed at 2020-5-4
++struct SPortInfo
++{
++   int64_t localPort, remoteAddr, remotePort;
++};
++typedef std::unordered_map<int64_t, SPortInfo> des_addr_map_t;
++des_addr_map_t des_addr_map;
++std::ofstream msg_record("message_record.txt");
++
+ SyscallMdl::SyscallMdl(Thread *thread)
+       : m_thread(thread)
+       , m_emulated(false)
+@@ -60,6 +78,8 @@ SyscallMdl::~SyscallMdl()
+    free(futex_counters);
+ }
+ 
++// static int lock_fd = -1;
++
+ bool SyscallMdl::runEnter(IntPtr syscall_number, syscall_args_t &args)
+ {
+    Core *core = m_thread->getCore();
+@@ -290,6 +310,155 @@ bool SyscallMdl::runEnter(IntPtr syscall_number, syscall_args_t &args)
+          break;
+       }
+ 
++      case InterChiplet::SYSCALL_BARRIER:
++      case InterChiplet::SYSCALL_LOCK:
++      case InterChiplet::SYSCALL_UNLOCK:
++      case InterChiplet::SYSCALL_LAUNCH:
++      case InterChiplet::SYSCALL_WAITLAUNCH:
++      case InterChiplet::SYSCALL_REMOTE_READ:
++      case InterChiplet::SYSCALL_REMOTE_WRITE:
++      case InterChiplet::SYSCALL_REMOTE_READ_BATCH:
++      case InterChiplet::SYSCALL_REMOTE_WRITE_BATCH:
++      {
++         CoreManager::InterchipletCall pending(*Sim()->getCoreManager());
++         // Get current cycle
++         SubsecondTime start_time = m_thread->getCore()->getPerformanceModel()->getElapsedTime();
++         // Convert SubsecondTime to cycles in global clock domain
++         const ComponentPeriod *dom_global = Sim()->getDvfsManager()->getGlobalDomain();
++         UInt64 cycles = SubsecondTime::divideRounded(start_time, *dom_global);
++
++         InterChiplet::SyncCommandResult sync_res;
++         UInt64 end_time = cycles;
++         {
++         ScopedLock rpc(Sim()->getCoreManager()->interchipletLock());
++         switch (syscall_number)
++         {
++            case InterChiplet::SYSCALL_REMOTE_READ_BATCH:
++            case InterChiplet::SYSCALL_REMOTE_WRITE_BATCH:
++            {
++               int count=args.arg3;
++               LOG_ASSERT_ERROR(count>0 && count<=InterChiplet::MAX_BATCH_MESSAGES,"Invalid batch size");
++               std::vector<InterChiplet::RemoteMessage> messages(count);
++               core->accessMemory(Core::NONE,Core::READ,args.arg2,
++                                  reinterpret_cast<char*>(messages.data()),count*sizeof(messages[0]));
++               sync_res=InterChiplet::batchSync(cycles,args.arg0,args.arg1,messages.data(),count,
++                          syscall_number==InterChiplet::SYSCALL_REMOTE_READ_BATCH);
++               break;
++            }
++            case InterChiplet::SYSCALL_BARRIER:
++            {
++               int uid = args.arg0;
++               int src_x = args.arg1;
++               int src_y = args.arg2;
++               int count = args.arg3;
++               sync_res = InterChiplet::writeSync(
++                  cycles, src_x, src_y, uid, 0, 1, InterChiplet::SPD_BARRIER + count);
++               break;
++            }
++            case InterChiplet::SYSCALL_LOCK:
++            {
++               int uid = args.arg0;
++               int src_x = args.arg1;
++               int src_y = args.arg2;
++               sync_res = InterChiplet::writeSync(
++                  cycles, src_x, src_y, uid, 0, 1, InterChiplet::SPD_LOCK);
++               break;
++            }
++            case InterChiplet::SYSCALL_UNLOCK:
++            {
++               int uid = args.arg0;
++               int src_x = args.arg1;
++               int src_y = args.arg2;
++               sync_res = InterChiplet::writeSync(
++                  cycles, src_x, src_y, uid, 0, 1, InterChiplet::SPD_UNLOCK);
++               break;
++            }
++            case InterChiplet::SYSCALL_LAUNCH:
++            {
++               int dst_x = args.arg0;
++               int dst_y = args.arg1;
++               int src_x = args.arg2;
++               int src_y = args.arg3;
++               sync_res = InterChiplet::writeSync(
++                  cycles, src_x, src_y, dst_x, dst_y, 1, InterChiplet::SPD_LAUNCH);
++               break;
++            }
++            case InterChiplet::SYSCALL_WAITLAUNCH:
++            {
++               int dst_x = args.arg0;
++               int dst_y = args.arg1;
++               int src_x = args.arg2;
++               int src_y = args.arg3;
++               sync_res = InterChiplet::readSync(
++                  cycles, src_x, src_y, dst_x, dst_y, 1, InterChiplet::SPD_LAUNCH);
++               break;
++            }
++            case InterChiplet::SYSCALL_REMOTE_WRITE:
++            {
++               int dst_x = args.arg0;
++               int dst_y = args.arg1;
++               int src_x = args.arg2;
++               int src_y = args.arg3;
++               int nbytes = args.arg5;
++               
++               // 计时开始
++               struct timespec start_time, end_time;
++               clock_gettime(CLOCK_MONOTONIC, &start_time);
++               
++               sync_res = InterChiplet::writeSync(cycles, src_x, src_y, dst_x, dst_y, nbytes, 0);
++               
++               // 计时结束并计算耗时
++               clock_gettime(CLOCK_MONOTONIC, &end_time);
++               double elapsed_time = (end_time.tv_sec - start_time.tv_sec) * 1e9 + (end_time.tv_nsec - start_time.tv_nsec);
++               printf("[loong] InterChiplet::writeSync time cost: %ld ns\n", (long)elapsed_time);
++               
++               break;
++            }
++            case InterChiplet::SYSCALL_REMOTE_READ:
++            {
++               // Send WRITE command and wait for SYNC.
++               int dst_x = args.arg0;
++               int dst_y = args.arg1;
++               int src_x = args.arg2;
++               int src_y = args.arg3;
++               int nbytes = args.arg5;
++               
++               // 计时开始
++               struct timespec start_time, end_time;
++               clock_gettime(CLOCK_MONOTONIC, &start_time);
++               
++               sync_res = InterChiplet::readSync(cycles, src_x, src_y, dst_x, dst_y, nbytes, 0);
++               
++               // 计时结束并计算耗时
++               clock_gettime(CLOCK_MONOTONIC, &end_time);
++               double elapsed_time = (end_time.tv_sec - start_time.tv_sec) * 1e9 + (end_time.tv_nsec - start_time.tv_nsec);
++               printf("[loong] InterChiplet::readSync time cost: %ld ns\n", (long)elapsed_time);
++               
++               break;
++            }
++         }
++         end_time = sync_res.m_cycle_resp;
++         Sim()->getCoreManager()->setNextReportCycles(sync_res.m_cycle_req);
++         fflush(stdout);
++         } // Do not hold the RPC lock while advancing the CPU performance model.
++
++         // Update simulator time.
++         ComponentPeriod time_wake_period =
++               *(Sim()->getDvfsManager()->getGlobalDomain()) * end_time;
++         SubsecondTime time_wake = time_wake_period.getPeriod();
++         SubsecondTime sleep_end_time;
++         Sim()->getSyscallServer()->handleSleepCall(m_thread->getId(), time_wake, start_time,
++                                                      sleep_end_time);
++
++         // Sleep core until specified time.
++         if (m_thread->reschedule(sleep_end_time, core)) core = m_thread->getCore();
++
++         core->getPerformanceModel()->queuePseudoInstruction(
++               new SyncInstruction(sleep_end_time, SyncInstruction::SLEEP));
++
++         break;
++      }
++
+       case static_cast<unsigned long>(-1):
+       default:
+          break;
+diff --git a/common/system/core_manager.cc b/common/system/core_manager.cc
+index cf38dcb..6d9e88b 100644
+--- a/common/system/core_manager.cc
++++ b/common/system/core_manager.cc
+@@ -15,17 +15,25 @@
+ 
+ #include "log.h"
+ 
++/// changed by loong at 2026-3-1
++#include <algorithm>
++#include "../../../interchiplet/includes/sync_protocol.h"
++
+ CoreManager::CoreManager()
+       : m_core_tls(TLS::create())
+       , m_thread_type_tls(TLS::create())
+       , m_num_registered_sim_threads(0)
+       , m_num_registered_core_threads(0)
++      , m_num_sim_thread_exited(0)
++      , m_slowest_core_id(0)
++      , m_next_report_cycle(1)
+ {
+    LOG_PRINT("Starting CoreManager Constructor.");
+ 
+    for (UInt32 i = 0; i < Config::getSingleton()->getTotalCores(); i++)
+    {
+       m_cores.push_back(new Core(i));
++      m_cycles.push_back(0);
+    }
+ 
+    LOG_PRINT("Finished CoreManager Constructor.");
+@@ -126,3 +134,37 @@ bool CoreManager::amiUserThread()
+ {
+     return m_thread_type_tls->getInt() == APP_THREAD;
+ }
++
++/// changed by loong at 2026-3-1
++void CoreManager::reportCycles(core_id_t core_id, UInt64 cycles) {
++    UInt64 *slot=&m_cycles.at(core_id);
++    UInt64 previous=__atomic_load_n(slot,__ATOMIC_RELAXED);
++    while (previous<cycles && !__atomic_compare_exchange_n(slot,&previous,cycles,false,
++            __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
++    // Continue pulling local network packets while a syscall prepares or waits;
++    // it must register its event before newer progress can be advertised.
++    if (__atomic_load_n(&m_interchiplet_pending,__ATOMIC_SEQ_CST)) return;
++    auto minimum=[&] {
++        UInt64 value=~UInt64(0);
++        for (const auto &cycle:m_cycles)
++            value=std::min(value,__atomic_load_n(&cycle,__ATOMIC_RELAXED));
++        return value;
++    };
++    if (minimum()<__atomic_load_n(&m_next_report_cycle,__ATOMIC_ACQUIRE)) return;
++    ScopedLock rpc(m_interchiplet_lock);
++    UInt64 current=minimum();
++    if (!__atomic_load_n(&m_interchiplet_pending,__ATOMIC_SEQ_CST) &&
++        current>=__atomic_load_n(&m_next_report_cycle,__ATOMIC_ACQUIRE))
++        setNextReportCycles(InterChiplet::cycleSync(current).m_cycle_req);
++}
++
++void CoreManager::exitSimThread(core_id_t core_id) {
++    ScopedLock rpc(m_interchiplet_lock);
++    ++m_num_sim_thread_exited;
++    if (m_num_sim_thread_exited == m_cores.size()){
++        UInt64 latest=0;
++        for (const auto &cycle:m_cycles)
++            latest=std::max(latest,__atomic_load_n(&cycle,__ATOMIC_RELAXED));
++        InterChiplet::cycleSync(latest);
++    }
++}
+\ No newline at end of file
+diff --git a/common/system/core_manager.h b/common/system/core_manager.h
+index 8028552..2199e1e 100644
+--- a/common/system/core_manager.h
++++ b/common/system/core_manager.h
+@@ -50,6 +50,22 @@ class CoreManager
+       bool amiUserThread();
+       bool amiCoreThread();
+       bool amiSimThread();
++
++      /// changed by loong at 2026-3-1
++      class InterchipletCall {
++         CoreManager& manager;
++       public:
++         explicit InterchipletCall(CoreManager& m):manager(m) {
++            __atomic_add_fetch(&manager.m_interchiplet_pending,1,__ATOMIC_SEQ_CST);
++         }
++         ~InterchipletCall() {
++            __atomic_sub_fetch(&manager.m_interchiplet_pending,1,__ATOMIC_SEQ_CST);
++         }
++      };
++      Lock& interchipletLock() { return m_interchiplet_lock; }
++      void reportCycles(core_id_t core_id, UInt64 cycles);
++      void setNextReportCycles(UInt64 cycles) { __atomic_store_n(&m_next_report_cycle,cycles,__ATOMIC_RELEASE); }
++      void exitSimThread(core_id_t core_id);
+    private:
+ 
+       UInt32 *tid_map;
+@@ -61,6 +77,14 @@ class CoreManager
+       Lock m_num_registered_threads_lock;
+ 
+       std::vector<Core*> m_cores;
++      /// changed by loong at 2026-3-1
++      std::vector<UInt64> m_cycles;
++    //   std::vector<UInt8> m_sim_thread_exited;
++      UInt32 m_num_sim_thread_exited;
++      core_id_t m_slowest_core_id;
++      UInt64 m_next_report_cycle;
++      Lock m_interchiplet_lock;
++      UInt32 m_interchiplet_pending = 0;
+ };
+ 
+ #endif
+diff --git a/common/system/sim_thread.cc b/common/system/sim_thread.cc
+index 4d30cb1..64eccac 100644
+--- a/common/system/sim_thread.cc
++++ b/common/system/sim_thread.cc
+@@ -6,6 +6,9 @@
+ #include "sim_thread_manager.h"
+ #include "sim_api.h"
+ 
++/// changed by loong at 2026-3-1
++#include "performance_model.h"
++#include "dvfs_manager.h"
+ SimThread::SimThread()
+    : m_thread(NULL)
+ {
+@@ -35,11 +38,22 @@ void SimThread::run()
+    net->registerCallback(SIM_THREAD_TERMINATE_THREADS,
+                          terminateFunc,
+                          (void *)&cont);
+-
++   PerformanceModel *prfmdl = Sim()->getCoreManager()->getCurrentCore()->getPerformanceModel();
++   const ComponentPeriod *dom_global = Sim()->getDvfsManager()->getGlobalDomain();
++   UInt64 cycles;
+    // Actual work gets done here
+-   while (cont)
+-      net->netPullFromTransport();
+-
++   while (cont){
++       SubsecondTime start_time = prfmdl->getElapsedTime();
++       // Convert SubsecondTime to cycles in global clock domain
++       cycles = SubsecondTime::divideRounded(start_time, *dom_global);
++       Sim()->getCoreManager()->reportCycles(core_id, cycles);
++       net->netPullFromTransport();
++   }
++   SubsecondTime end_time = prfmdl->getElapsedTime();
++   // Convert SubsecondTime to cycles in global clock domain
++   cycles = SubsecondTime::divideRounded(end_time, *dom_global);
++   Sim()->getCoreManager()->reportCycles(core_id, cycles);
++   Sim()->getCoreManager()->exitSimThread(core_id);
+    Sim()->getSimThreadManager()->simThreadExitCallback();
+ 
+    LOG_PRINT("Sim thread exiting");
+diff --git a/common/system/simulator.cc b/common/system/simulator.cc
+index 561b238..9de10bb 100644
+--- a/common/system/simulator.cc
++++ b/common/system/simulator.cc
+@@ -30,6 +30,8 @@
+ 
+ #include <sstream>
+ 
++#include "../../../interchiplet/includes/sync_protocol.h"
++
+ Simulator *Simulator::m_singleton;
+ config::Config *Simulator::m_config_file;
+ bool Simulator::m_config_file_allowed = true;
+@@ -336,4 +338,5 @@ void Simulator::printInstModeSummary()
+          LOG_PRINT_ERROR("Unknown ROI mode");
+    }
+    printf("[SNIPER] --------------------------------------------------------------------------------\n");
++   m_core_manager->setNextReportCycles(InterChiplet::cycleSync(0).m_cycle_req);
+ }
+diff --git a/sift/recorder/globals.h b/sift/recorder/globals.h
+index d2fb8c2..5bef00f 100644
+--- a/sift/recorder/globals.h
++++ b/sift/recorder/globals.h
+@@ -19,7 +19,8 @@
+ 
+ #define LINE_SIZE_BYTES 64
+ #define MAX_NUM_SYSCALLS 4096
+-#define MAX_NUM_THREADS_DEFAULT 128
++// #define MAX_NUM_THREADS_DEFAULT 128
++#define MAX_NUM_THREADS_DEFAULT 1024
+ 
+ extern KNOB<std::string> KnobOutputFile;
+ extern KNOB<UINT64> KnobBlocksize;
+diff --git a/sift/recorder/syscall_modeling.cc b/sift/recorder/syscall_modeling.cc
+index 4944127..13c9149 100644
+--- a/sift/recorder/syscall_modeling.cc
++++ b/sift/recorder/syscall_modeling.cc
+@@ -7,6 +7,10 @@
+ #include <unistd.h>
+ #include <syscall.h>
+ 
++#include "../../../interchiplet/includes/pipe_comm.h"
++#include "../../../interchiplet/includes/batch_message.h"
++#include <algorithm>
++
+ bool handleAccessMemory(void *arg, Sift::MemoryLockType lock_signal, Sift::MemoryOpType mem_op, uint64_t d_addr, uint8_t* data_buffer, uint32_t data_size)
+ {
+    // Lock memory globally if requested
+@@ -40,6 +44,58 @@ bool handleAccessMemory(void *arg, Sift::MemoryLockType lock_signal, Sift::Memor
+    return true;
+ }
+ 
++InterChiplet::PipeComm global_pipe_comm;
++
++struct BatchCopy {
++   InterChiplet::PipeCommUnit *unit;
++   void *data;
++   int bytes;
++};
++struct BatchWorker {
++   std::vector<BatchCopy> *copies;
++   int index, workers;
++   bool receive;
++};
++static VOID batchCopyWorker(VOID *arg) {
++   BatchWorker &worker=*static_cast<BatchWorker*>(arg);
++   for (size_t i=worker.index; i<worker.copies->size(); i+=worker.workers) {
++      BatchCopy &copy=(*worker.copies)[i];
++      int bytes=worker.receive ? copy.unit->read_data(copy.data,copy.bytes,true)
++                               : copy.unit->write_data(copy.data,copy.bytes);
++      if (bytes!=copy.bytes) PIN_ExitProcess(1);
++   }
++}
++
++static void batchPayload(int64_t x,int64_t y,InterChiplet::RemoteMessage *messages,int count,bool receive) {
++   std::vector<BatchCopy> copies;
++   // Control replies are consumed here, on one thread. Workers only touch
++   // their own already-open flow; cached offsets survive subsequent batches.
++   for (int i=0; i<count; ++i) {
++      auto &m=messages[i];
++      std::string path=receive ? InterChiplet::receiveSync(m.x,m.y,x,y)
++                               : InterChiplet::sendSync(x,y,m.x,m.y);
++      copies.push_back({global_pipe_comm.prepare(path.c_str(),receive),m.data,static_cast<int>(m.bytes)});
++   }
++   int workers=4;
++   const char *setting=getenv("LEGOSIM_V2_BATCH_IO_WORKERS");
++   if (setting) workers=atoi(setting);
++   if (workers<1 || workers>InterChiplet::MAX_BATCH_MESSAGES) PIN_ExitProcess(1);
++   workers=std::min(workers,count);
++   std::vector<BatchWorker> tasks(workers);
++   std::vector<PIN_THREAD_UID> ids(workers);
++   for (int i=0; i<workers; ++i) {
++      tasks[i]={&copies,i,workers,receive};
++      if (workers==1) batchCopyWorker(&tasks[i]);
++      else if (PIN_SpawnInternalThread(batchCopyWorker,&tasks[i],0,&ids[i])==INVALID_THREADID)
++         PIN_ExitProcess(1);
++   }
++   if (workers>1) for (int i=0; i<workers; ++i) {
++      INT32 status;
++      if (!PIN_WaitForThreadTermination(ids[i],PIN_INFINITE_TIMEOUT,&status) || status) PIN_ExitProcess(1);
++   }
++   printf("Batch IO workers=%d messages=%d direction=%s\n",workers,count,receive ? "receive" : "send");
++}
++
+ // Emulate all system calls
+ // Do this as a regular callback (versus syscall enter/exit functions) as those hold the global pin lock
+ VOID emulateSyscallFunc(THREADID threadid, CONTEXT *ctxt)
+@@ -174,6 +230,196 @@ VOID emulateSyscallFunc(THREADID threadid, CONTEXT *ctxt)
+          case SYS_exit_group:
+             thread_data[threadid].output->Syscall(syscall_number, (char*)args, sizeof(args));
+             break;
++
++         case InterChiplet::SYSCALL_BARRIER:
++         case InterChiplet::SYSCALL_LOCK:
++         case InterChiplet::SYSCALL_UNLOCK:
++         case InterChiplet::SYSCALL_LAUNCH:
++         case InterChiplet::SYSCALL_WAITLAUNCH:
++         case InterChiplet::SYSCALL_REMOTE_READ:
++         case InterChiplet::SYSCALL_REMOTE_WRITE:
++         case InterChiplet::SYSCALL_REMOTE_READ_BATCH:
++         case InterChiplet::SYSCALL_REMOTE_WRITE_BATCH:
++         {
++            thread_data[threadid].last_syscall_number = syscall_number;
++            thread_data[threadid].last_syscall_emulated=true;
++
++            // bool data_transfered = false;
++
++            switch (syscall_number)
++            {
++               case InterChiplet::SYSCALL_REMOTE_WRITE_BATCH:
++               {
++                  // Drain earlier SIFT work/CYCLE exchanges before Pin owns
++                  // stdin for data-file replies. The core then waits for the
++                  // next SIFT request until prepublication finishes.
++                  Sift::EmuRequest request={}; Sift::EmuReply response={};
++                  sift_assert(thread_data[threadid].output->Emulate(Sift::EmuTypeGetTime,request,response));
++                  // Publish payloads before timing completion can release an
++                  // early receiver. Its READ still enforces network timing.
++                  batchPayload(args[0],args[1],reinterpret_cast<InterChiplet::RemoteMessage*>(args[2]),args[3],false);
++                  break;
++               }
++               case InterChiplet::SYSCALL_BARRIER:
++               {
++                  int uid = args[0];
++                  int srcX = args[1];
++                  int srcY = args[2];
++                  int count = args[3];
++
++                  printf("Enter Sniper barrier\n");
++                  InterChiplet::barrierSync(srcX, srcY, uid, count);
++                  break;
++               }
++               case InterChiplet::SYSCALL_LOCK:
++               {
++                  int uid = args[0];
++                  int srcX = args[1];
++                  int srcY = args[2];
++
++                  printf("Enter Sniper lock\n");
++                  InterChiplet::lockSync(srcX, srcY, uid);
++                  break;
++               }
++               case InterChiplet::SYSCALL_UNLOCK:
++               {
++                  int uid = args[0];
++                  int srcX = args[1];
++                  int srcY = args[2];
++
++                  printf("Enter Sniper unlock\n");
++                  InterChiplet::unlockSync(srcX, srcY, uid);
++                  break;
++               }
++               case InterChiplet::SYSCALL_LAUNCH:
++               {
++                  int dstX = args[0];
++                  int dstY = args[1];
++                  int srcX = args[2];
++                  int srcY = args[3];
++
++                  printf("Enter Sniper launch\n");
++                  InterChiplet::launchSync(srcX, srcY, dstX, dstY);
++                  break;
++               }
++               case InterChiplet::SYSCALL_WAITLAUNCH:
++               {
++                  int dstX = args[0];
++                  int dstY = args[1];
++                  int* srcX = (int*)args[2];
++                  int* srcY = (int*)args[3];
++
++                  printf("Enter Sniper waitLaunch\n");
++                  InterChiplet::waitlaunchSync(srcX, srcY, dstX, dstY);
++
++                  args[2] = *srcX;
++                  args[3] = *srcY;
++                  break;
++               }
++               // case InterChiplet::SYSCALL_REMOTE_READ:
++               // {
++               //    int dstX = args[0];
++               //    int dstY = args[1];
++               //    int srcX = args[2];
++               //    int srcY = args[3];
++               //    int* data = (int*)args[4];
++               //    int nbytes = args[5];
++
++               //    printf("Enter Sniper receiveMessage\n");
++               //    std::string fileName = InterChiplet::receiveSync(srcX, srcY, dstX, dstY);
++               //    // // if (!fileName.empty()) {
++               //    //    //  data_transfered = true;
++               //        global_pipe_comm.read_data(fileName.c_str(), data,
++               //                                   nbytes);
++               //    // }
++               //    // InterChiplet::receiveSync(-1, -1, -1, -1);
++               //    break;
++               // }
++               // case InterChiplet::SYSCALL_REMOTE_WRITE:
++               // {
++               //    int dstX = args[0];
++               //    int dstY = args[1];
++               //    int srcX = args[2];
++               //    int srcY = args[3];
++               //    int* data = (int*)args[4];
++               //    int nbytes = args[5];
++
++               //    printf("Enter Sniper sendMessage\n");
++               //    std::string fileName = InterChiplet::sendSync(srcX, srcY, dstX, dstY);
++               //    // if (!fileName.empty()) {
++               //    //     data_transfered = true;
++               //        global_pipe_comm.write_data(fileName.c_str(), data,
++               //                                    nbytes);
++               //    // }
++               //    // InterChiplet::sendSync(-1, -1, -1, -1);
++               //    break;
++               // }
++            }
++
++            fflush(stdout);
++
++            thread_data[threadid].last_syscall_returnval = 1;
++            thread_data[threadid].output->Syscall(syscall_number, (char *)args, sizeof(args));
++            switch (syscall_number)
++            {
++               case InterChiplet::SYSCALL_REMOTE_READ_BATCH:
++               {
++                  batchPayload(args[0],args[1],reinterpret_cast<InterChiplet::RemoteMessage*>(args[2]),
++                               args[3],true);
++                  break;
++               }
++               case InterChiplet::SYSCALL_REMOTE_READ:
++               {
++                  int dstX = args[0];
++                  int dstY = args[1];
++                  int srcX = args[2];
++                  int srcY = args[3];
++                  int* data = (int*)args[4];
++                  int nbytes = args[5];
++
++                  printf("Enter Sniper receiveMessage\n");
++                  // if (!data_transfered) {
++                      std::string fileName =
++                          InterChiplet::receiveSync(srcX, srcY, dstX, dstY);
++                     //  if (!fileName.empty()) {
++                          global_pipe_comm.read_data(fileName.c_str(), data,
++                                                     nbytes);
++                     //  } else {
++                     //      printf("[loong] receiveSync failed\n");
++                     //  }
++                  // }
++                  // InterChiplet::receiveSync(-1, -1, -1, -1);
++                  break;
++               }
++               case InterChiplet::SYSCALL_REMOTE_WRITE:
++               {
++                  int dstX = args[0];
++                  int dstY = args[1];
++                  int srcX = args[2];
++                  int srcY = args[3];
++                  int* data = (int*)args[4];
++                  int nbytes = args[5];
++
++                  printf("Enter Sniper sendMessage\n");
++                  // if (!data_transfered) {
++                      std::string fileName =
++                          InterChiplet::sendSync(srcX, srcY, dstX, dstY);
++
++                     //  if (!fileName.empty()) {
++                          global_pipe_comm.write_data(fileName.c_str(), data,
++                                                      nbytes);
++                     //  } else {
++                     //      printf("[loong] sendSync failed\n");
++                     //  }
++                  // }
++                  // InterChiplet::sendSync(-1, -1, -1, -1);
++                  break;
++               }
++
++               fflush(stdout);
++            }
++            break;
++         }
+       }
+    }
+ }

@@ -1,0 +1,24 @@
+{
+  "name": "BS",
+  "default_gpu_count": 4,
+  "gpu_count_configuration": "run.sh --gpu-count N / make GPU_COUNT=N",
+  "total_chiplets": "GPU_COUNT + 1 CPU coordinator",
+  "gpu_placement": "row-major grid with width ceil(GPU_COUNT / 2)",
+  "coordinator_placement": "one coordinate beyond the GPU grid",
+  "ring_dimension": 4096,
+  "slots": 2048,
+  "stage_count": 8,
+  "stage_schedule": "coordinator broadcasts full input; GPU workers gather contiguous output shards",
+  "worker_payload_transform": "cudaMemset stage marker; no arithmetic kernel",
+  "communication_integrity_check": "worker FNV-1a input checksum; coordinator metadata and full gathered-byte comparison",
+  "real_ckks_encryption": false,
+  "real_ckks_decryption": false,
+  "real_ckks_bootstrap": false,
+  "transport_model": "InterChiplet coordinator/worker messages; not NCCL",
+  "supported_gpu_count": [
+    1,
+    32
+  ],
+  "generated_files": "build/<profile>/gpus-<N>/generated",
+  "profiles": "same supplied ring size and eight stages"
+}

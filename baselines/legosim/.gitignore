@@ -1,0 +1,16 @@
+logs/
+.build-state/
+interchiplet/bin/
+interchiplet/lib/
+interchiplet/build/
+popnet_chiplet/build/
+benchmark/*/build/
+benchmark/*/bin/
+benchmark/*/obj/
+benchmark/*/cuobj/
+benchmark/*/proc_*/
+snipersim/pin_kit/
+snipersim/python_kit/
+snipersim/xed/
+snipersim/mbuild/
+snipersim/mcpat/

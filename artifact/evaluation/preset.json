@@ -1,0 +1,98 @@
+{
+  "MLP": {
+    "load": 4,
+    "simlets": 20,
+    "profile_window": 40000,
+    "phase_cycles": 400000,
+    "sync": "tree",
+    "workers": 1,
+    "gpu_count": 20,
+    "progress_period": 5000
+  },
+  "DLRM": {
+    "load": 1,
+    "simlets": 25,
+    "profile_window": 40000,
+    "phase_cycles": 400000,
+    "sync": "tree",
+    "workers": 1,
+    "gpu_count": 20,
+    "progress_period": 5000
+  },
+  "ResNet-50": {
+    "load": 1,
+    "resnet_batch": 32,
+    "simlets": 30,
+    "profile_window": 400000,
+    "phase_cycles": 400000,
+    "resnet_packet_images": 1,
+    "resnet_layout": "domains",
+    "resnet_route": "direct",
+    "sync": "static",
+    "workers": 1,
+    "gpu_count": 20,
+    "progress_period": 5000
+  },
+  "MoE": {
+    "load": 16,
+    "simlets": 28,
+    "profile_window": 400000,
+    "phase_cycles": 400000,
+    "moe_transport": "direct",
+    "moe_locality": "domains",
+    "moe_microbatch": 8,
+    "sync": "static",
+    "workers": 1,
+    "gpu_count": 20,
+    "progress_period": 5000
+  },
+  "BFS": {
+    "load": 16,
+    "simlets": 28,
+    "profile_window": 400000,
+    "phase_cycles": 400000,
+    "bfs_layout": "domains",
+    "sync": "static",
+    "workers": 1,
+    "gpu_count": 20,
+    "progress_period": 5000
+  },
+  "PageRank": {
+    "load": 1,
+    "simlets": 26,
+    "profile_window": 400000,
+    "phase_cycles": 400000,
+    "gpu_progress_period": 1536,
+    "graph_placement": "halves",
+    "graph_community_gpus": 12,
+    "graph_iterations": 30,
+    "sync": "static",
+    "workers": 1,
+    "gpu_count": 20,
+    "progress_period": 5000
+  },
+  "PDE": {
+    "load": 12,
+    "simlets": 26,
+    "profile_window": 40000,
+    "phase_cycles": 400000,
+    "pde_halo": "colored",
+    "pde_buffers": "swap",
+    "gpu_progress_period": 288,
+    "sync": "tree",
+    "workers": 1,
+    "gpu_count": 20,
+    "progress_period": 5000
+  },
+  "BS": {
+    "load": 2,
+    "simlets": 21,
+    "profile_window": 40000,
+    "phase_cycles": 400000,
+    "bs_broadcast": "tree",
+    "sync": "tree",
+    "workers": 1,
+    "gpu_count": 20,
+    "progress_period": 5000
+  }
+}

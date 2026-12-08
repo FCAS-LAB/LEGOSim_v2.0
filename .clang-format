@@ -1,0 +1,4 @@
+# .clang-format
+BasedOnStyle: LLVM        # 基础风格
+BreakBeforeBraces: Attach # 左大括号不换行
+IndentWidth: 4            # 缩进宽度，可根据喜好调整

@@ -1,0 +1,5 @@
+machines,total_simulation_seconds,synchronization_overhead_percent,runtime_relative_to_one_machine,time_reduction_vs_one_machine_percent
+1,1344,0.32,1.00,0.00
+2,903,0.92,0.67,32.81
+4,887,1.13,0.66,34.00
+8,746.696,1.37,0.56,44.44

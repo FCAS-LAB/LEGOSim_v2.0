@@ -1,0 +1,13 @@
+{
+  "base_commit": "b58797c3993148174c7de23a18f71fc22e92340f",
+  "patch_sha256": "165c31fbd05aa85230d2f8375c8c5b1873a965acbaedf3fbddde0ee3bd1a1898",
+  "files": {
+    "common/core/syscall_model.cc": "525ce5ba60fead5c75013c57b59d8a97a3b86c0ba9e3179d8a5970f1eabaa75c",
+    "common/system/core_manager.cc": "69940c6b8cda0555eb92d1144b0fb6b968e32a5739d3237e13c9b620bbf0e73c",
+    "common/system/core_manager.h": "a4ab06409648ef2e4ad32da03a6e05305b2edba67a80f9e90616e6a1cc98afdb",
+    "common/system/sim_thread.cc": "06131f530dd39ffc4aa53a35aac0db4571aa14042ea6489a00a548b501b23a55",
+    "common/system/simulator.cc": "a237bf8017dd2465603ef237aa10288f9a777f27f2a43805d57d263085e55732",
+    "sift/recorder/globals.h": "386b4b74f6cfe648ba26c733c558c130c73daa7e5651fda4f5b8c2618d3a3632",
+    "sift/recorder/syscall_modeling.cc": "202814ee67cdc032264df7800b2ac5a2f3563f1e1d58bcbf1b7e8ce93e516478"
+  }
+}

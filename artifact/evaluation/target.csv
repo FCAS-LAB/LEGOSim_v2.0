@@ -1,0 +1,9 @@
+benchmark,communication_locality,legosim_three_stage_seconds,legosim_v2_total_seconds,time_reduction_percent,speedup_ratio
+MLP,weak,6328,3326.82,47.43,1.90
+DLRM,weak,3919,2219,43.38,1.77
+ResNet-50,strong,26056,14488,44.40,1.80
+MoE,strong,2570,1619.28,36.99,1.59
+BFS,strong,241.606,129.407,46.44,1.87
+PageRank,strong,269.828,159.805,40.78,1.69
+PDE,weak,1085.936,593.113,45.38,1.83
+BS,weak,354377.729746384,202475.531623192,42.86,1.75

@@ -1,0 +1,14 @@
+{
+  "base_commit": "90ec3399763d7c8512cfe7dc193473086c38ca38",
+  "patch_sha256": "9c72d050448ea59217896d335315a09f110b0f3d52e1ec951e67e41dff4c59e2",
+  "files": {
+    "libcuda/Makefile": "71dd02c0a5974ac18e1df6c686c0bdfef7dfee8e97701fef01945aa433960e7f",
+    "libcuda/cuda_runtime_api.cc": "6b57a18eea80ebe3e8974e811ef023560209fd45ea241d1ace66711489707e0d",
+    "setup_environment": "caba95d27b3736cd007918e7c2e6038e4c525f58ba2b0cb6644c11a9022cb3a4",
+    "src/abstract_hardware_model.cc": "9b0428155087136a5dcb56bdf3e51c545a758d74fe2cf3c5c0629f2bbc65cf0d",
+    "src/abstract_hardware_model.h": "4b15cb303e82dc320230590e6c9ec4fb3217b23b791a60e0a1e84d024819e6ec",
+    "src/gpgpu-sim/Makefile": "bc774d013f426f55dd0b735d435d2256ead06858c20a657337ca48863921f5c4",
+    "src/gpgpu-sim/gpu-sim.cc": "12edc7bca7cc4f9f46083cc781bf21acf7130b41b083223e4062f26259b500ce",
+    "src/gpgpu-sim/gpu-sim.h": "851add43e9a77ebaecf73d5f49bce229465ceac16b1540f6ef720391bb583f36"
+  }
+}

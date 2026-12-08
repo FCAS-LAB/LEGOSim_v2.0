@@ -1,0 +1,7 @@
+{
+  "nlohmann_json": {
+    "commit": "a39f33b951dd18dc713ddffaa92a562b4a8b7937",
+    "source": "https://github.com/nlohmann/json",
+    "imported_from_local_cache": true
+  }
+}
