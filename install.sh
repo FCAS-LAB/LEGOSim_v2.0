@@ -63,9 +63,7 @@ ensure_module() {
         run git submodule update --init --recursive -- "$module"
     fi
     if [[ -n "$patch" && -s "$patch" ]]; then
-        if ((DRY_RUN)); then echo "+ apply patch if not already applied: $patch";
-        elif git -C "$module" apply --reverse --check "$ROOT/$patch" >/dev/null 2>&1; then echo "Patch already applied: $module";
-        else git -C "$module" apply --check "$ROOT/$patch"; run git -C "$module" apply "$ROOT/$patch"; fi
+        run python3 "$ROOT/interchiplet/patch/apply.py" --backend "$module"
     fi
 }
 for module in interchiplet/thirdparty/CLI11 interchiplet/thirdparty/spdlog interchiplet/thirdparty/yaml-cpp; do ensure_module "$module"; done

@@ -24,6 +24,41 @@ comparisons sequentially on the same reserved CPU set. Keep input, application
 parameters, CPU allocation and backend configurations identical across engines.
 Compile and prepare inputs before measuring simulator execution.
 
+## Get the source
+
+Clone the GitHub repository with all six pinned submodules:
+
+```sh
+git clone --recurse-submodules https://github.com/l00n9/LEGOSim_v2.0.git
+cd LEGOSim_v2.0
+```
+
+For an existing checkout, initialize its dependencies before building:
+
+```sh
+git submodule update --init --recursive
+```
+
+| Submodule | Pinned upstream commit |
+|---|---|
+| `snipersim` | `b58797c3993148174c7de23a18f71fc22e92340f` |
+| `gpgpu-sim` | `90ec3399763d7c8512cfe7dc193473086c38ca38` |
+| `popnet_chiplet` | `b81012b35a704be9e3a0e6a2e1e7b74a2c8a1c88` |
+| `interchiplet/thirdparty/CLI11` | `4ecbdd83e51eb49d1e4e99bea7c55e36c0426d34` |
+| `interchiplet/thirdparty/spdlog` | `c3aed4b68373955e1cc94307683d44dca1515d2b` |
+| `interchiplet/thirdparty/yaml-cpp` | `1d8ca1f35eb3a9c9142462b28282a848e5d29a91` |
+
+The installer applies the three backend integration patches and verifies the
+resulting source hashes against `.changed_files/*.json`. Keep the recorded upstream
+commits when updating the parent repository; maintain integration changes through
+`interchiplet/patch/*.diff` and their inventories. Applied patches appear as local
+changes inside the backend submodules. The three library submodules use their
+pinned upstream sources directly.
+
+Alternatively, extract the AE source archive and enter its top-level directory.
+It supplies expanded dependencies with the backend integration patches already
+applied. Keep `baselines/legosim` as the included independent source snapshot.
+
 ## Hardware and software
 
 Use an x86-64 Linux machine capable of running Intel Pin, with at least 32 logical
@@ -158,10 +193,12 @@ with LEGOSim v2.0 binaries. Source `setup_env.sh` from the appropriate engine's 
 The common benchmark runner switches roots automatically.
 
 The source archive includes populated dependencies and integrated backend changes.
-A Git checkout can initialize its pinned submodules through `install.sh`; the
-installer applies `interchiplet/patch/*.diff` only when needed. `./apply_patch.sh`
-is the corresponding explicit, idempotent operation. Maintainers can regenerate
-patches and `.changed_files` inventories with `./patch.sh`.
+For a Git checkout, `install.sh` initializes required submodules, checks the pinned
+backend versions, applies integration patches when needed, and verifies their
+source hashes. After dependency initialization, `./apply_patch.sh` performs the
+same idempotent patch checks explicitly; use `--backend popnet_chiplet` to select
+one backend. Maintainers can regenerate patches and `.changed_files` inventories
+with `./patch.sh`.
 
 ## Quick checks
 
